@@ -6,12 +6,13 @@ import { score, modelContract, modelQuote, bigSwing, solveIv, occ, similarDays, 
 import { detect, levels, WEIGHT } from './patterns.js';
 import { runLab, RULES } from './lab.js';
 import { push, newKeys, validEndpoint, SERVICE_WORKER, MANIFEST } from './push.js';
+import { STUDY } from './study.js';
 import { readFlow } from './flow.js';
 import { NAMES, FUNDS, EARNINGS } from './names.js';
 
 const UNIVERSE = Object.keys(NAMES);
 const IDEAS = 10;
-const VERSION = 6;       // bump to rebuild an early look after changing how picks are made
+const VERSION = 7;       // bump to rebuild an early look after changing how picks are made
 const LOCK = 8 * 60;     // 8:00 ET: the morning plan is fixed and alerts go out
 const ENTER = OPEN + 5;  // 9:35 ET: enter once the opening rush settles
 const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
@@ -150,7 +151,7 @@ export class Desk extends DurableObject {
 
     // The live rule is whichever did best on the older years; the newer years only grade it.
     const lab = runLab(history), rule = lab.rules.filter(r => r.old.n >= 100).sort((a, b) => b.old.avg - a.old.avg)[0] ?? lab.rules.find(r => r.id === 'patterns');
-    lab.live = rule.id; lab.rows = rule.rows;
+    lab.study = STUDY; lab.live = rule.id; lab.rows = rule.rows;
     for (const r of lab.rules) delete r.rows;
 
     const left = sess.today && sess.min > OPEN ? Math.max(0.1, (sess.close - sess.min) / (sess.close - OPEN)) : 1;
@@ -247,12 +248,13 @@ export class Desk extends DurableObject {
     if (this.visitors.size > 2000) this.visitors.clear();
     this.visitors.set(visitor, { date: today, n: mine + 1 });
     await this.db.put('chats', { date: today, n: count + 1 });
-    const rule = lab.rules.find(r => r.id === lab.live), base = lab.patterns.find(t => t.id + t.side === p.patternId);
+    const rule = lab.rules.find(r => r.id === lab.live), base = STUDY.patterns.find(t => t.id + t.side === p.patternId);
     const facts = {
       session: p.date, status: p.status,
       trade: p.mode === 'none' ? 'No trade: no good setup' : { ticker: p.sym, type: p.call ? 'call' : 'put', strike: p.strike, expiry: p.expiry, estimated_price: p.ask, start_condition: p.trigger ? `only if ${p.sym} trades ${p.call ? 'above' : 'below'} ${usd(p.trigger)}` : 'after the open', take_profit: '+30%', stop: '-30%', time_exit: 'the close', chance_of_30_percent: pct(p.odds.hit, 0), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}. ${e.text}`), next_earnings: p.earn ?? 'none known', headlines: p.news.map(n => n.title) },
-      pattern_history: base ? `${base.name}: right ${pct(base.right, 0)} of ${base.n} times over five sessions` : 'not measured',
+      pattern_history: base ? `${base.name}: right ${pct(base.right, 0)} of ${base.n} times over five sessions, against ${pct(base.side > 0 ? STUDY.up : 1 - STUDY.up, 0)} on any day` : 'not measured',
       backtest: `${rule.name} averaged ${pct(rule.fresh.avg)} per trade over ${rule.fresh.n} recent trades. It lost money.`,
+      big_study: `${STUDY.tested} pattern and contract setups were tested on ${STUDY.stocks} stocks. The one chosen for the final exam lost ${pct(-STUDY.exam.avg, 0)} per trade. No setup earned a place on the site.`,
       other_charts: p.board.map(b => `${b.sym} ${usd(b.S)} score ${b.score}${b.pattern ? ` ${b.pattern.name} (${b.pattern.state})` : ''}`),
     };
     try {

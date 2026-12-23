@@ -1,7 +1,7 @@
 # First Bell
 
 One call or put per US market day, justified by chart patterns, with its odds and a public record of every result.
-Live at https://first-bell.trt67pk4s4.workers.dev on Cloudflare Workers: a cron every 5 minutes drives one Durable Object.
+Live at https://firstbelltrades.pages.dev, a Cloudflare Pages address that forwards to the `first-bell` Worker (`pages/worker.js`): a cron every 5 minutes drives one Durable Object.
 
 - `src/patterns.js`: chart patterns (cup and handle, head and shoulders, double tops and bottoms, flags, triangles, breakouts, crosses, candles) and support/resistance
 - `src/lab.js`: compares five rules; picks the live one on older dates and grades it on newer ones
@@ -17,6 +17,11 @@ Live at https://first-bell.trt67pk4s4.workers.dev on Cloudflare Workers: a cron 
 
 Add two Worker secrets, `ALPACA_KEY` and `ALPACA_SECRET`, from a free Alpaca paper-trading account.
 Without them option prices are modelled from real share prices, and only share-volume surges are shown.
+
+## The study
+
+`study/study.mjs` tested pattern, contract and exit combinations on 169 stocks, with the newest 20% of dates held back for one exam.
+Nothing passed; see `study/result.json`. Those exam dates are now used up: a new study needs dates after 2026-12-22.
 
 ## Limits
 

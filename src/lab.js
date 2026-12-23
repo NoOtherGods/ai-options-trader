@@ -55,21 +55,5 @@ export function runLab(history, holds = [1]) {
     }
     rules.push({ id, hold, name: r.name, how: r.how, old: summary(rows.filter(x => x.date < split)), fresh: summary(rows.filter(x => x.date >= split)), rows: rows.filter(x => x.date >= split) });
   }
-  // How often price moved the pattern's way over the next five sessions, on first confirmation.
-  const stats = {}, base = { up: 0, n: 0 };
-  for (const sym of names) {
-    const b = history[sym], seen = {};
-    for (let i = 210; i + 5 <= b.length; i++) { base.n++; base.up += b[i + 4].close > b[i].open; }
-    for (let i = 210; i + 5 <= b.length; i++) for (const p of read[sym][i].p) {
-      const key = p.id + p.side;
-      if (p.state !== 'confirmed' || i - (seen[key] ?? -99) < 10) continue;
-      seen[key] = i;
-      const t = stats[key] ??= { id: p.id, side: p.side, name: p.name, n: 0, right: 0, move: 0 }, m = p.side * (b[i + 4].close / b[i].open - 1);
-      t.n++; t.right += m > 0; t.move += m;
-    }
-  }
-  return {
-    split, from: days[0], to: days.at(-1), total: days.length, up: base.up / base.n, rules,
-    patterns: Object.values(stats).map(t => ({ ...t, right: t.right / t.n, move: t.move / t.n })).sort((a, b) => b.n - a.n),
-  };
+  return { split, from: days[0], to: days.at(-1), total: days.length, rules };
 }
