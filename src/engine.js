@@ -101,7 +101,14 @@ export function weeklyExpiry(date) {
   }
 }
 
-/** Monthly expiry (third Friday) at least four weeks out, for the bigger setups. */
+/** The last weekly expiry within three weeks. */
+export function swingExpiry(date) {
+  let d = addDay(date, 21);
+  while (!friday(d)) d = addDay(d, -1);
+  return tradable(d);
+}
+
+/** Monthly expiry (third Friday) at least four weeks out, only for exceptional setups. */
 export function monthlyExpiry(date) {
   for (let d = addDay(date, 28); ; d = addDay(d)) {
     if (friday(d) && +d.slice(8) > 14 && +d.slice(8) < 22) return tradable(d);
@@ -136,9 +143,9 @@ export function modelContract(S, realised, call, date, sessionLeft = 1) {
   return { strike, expiry, iv, days, ...q, odds: odds({ S, K: strike, days, iv, call, ...q, sessionLeft }) };
 }
 
-/** A month-plus call or put on a large pattern: what it pays if price reaches the pattern's target halfway to expiry. */
-export function bigSwing(S, realised, p, date) {
-  const call = p.side > 0, strike = strikeNear(S), expiry = monthlyExpiry(date), iv = assumedVol(realised), days = life(date, expiry);
+/** A call or put on a large pattern: what it pays if price reaches the pattern's target halfway to expiry. */
+export function bigSwing(S, realised, p, date, expiry) {
+  const call = p.side > 0, strike = strikeNear(S), iv = assumedVol(realised), days = life(date, expiry);
   const { ask } = modelQuote(S, strike, days, iv, call);
   return {
     call, strike, expiry, ask, move: p.target / S - 1,

@@ -31,6 +31,7 @@ self.addEventListener('push', e => e.waitUntil((async () => {
     const p = (await (await fetch('/api/state')).json()).pick, side = p.call ? 'call' : 'put';
     if (p.mode === 'none') { title = 'No trade today'; body = 'No setup is good enough. Sitting out is a position too.'; }
     else { title = p.sym + ' $' + p.strike + ' ' + side; body = p.mode === 'trigger' ? 'Only if ' + p.sym + ' trades ' + (p.call ? 'above' : 'below') + ' $' + p.trigger.toFixed(2) + '. Tap for the plan.' : 'Buy near $' + p.ask.toFixed(2) + '. Tap for the plan.'; }
+    if (p.swings.some(s => s.long)) body += ' Plus a rare long-term setup.';
   } catch {}
   await self.registration.showNotification(title, { body, icon: '/icon.png', tag: 'trade' });
 })()));

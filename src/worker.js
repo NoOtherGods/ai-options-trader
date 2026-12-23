@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import page from '../public/index.html';
 import icon from '../public/icon.bin';
 import { session, et, addDay, OPEN } from './calendar.js';
-import { score, modelContract, modelQuote, bigSwing, solveIv, occ, similarDays, odds, life, TARGET, STOP, INTRADAY } from './engine.js';
+import { score, modelContract, modelQuote, bigSwing, swingExpiry, monthlyExpiry, solveIv, occ, similarDays, odds, life, TARGET, STOP, INTRADAY } from './engine.js';
 import { detect, levels, WEIGHT } from './patterns.js';
 import { runLab, RULES } from './lab.js';
 import { push, newKeys, validEndpoint, SERVICE_WORKER, MANIFEST } from './push.js';
@@ -12,7 +12,7 @@ import { NAMES, FUNDS, EARNINGS } from './names.js';
 
 const UNIVERSE = Object.keys(NAMES);
 const IDEAS = 10;
-const VERSION = 7;       // bump to rebuild an early look after changing how picks are made
+const VERSION = 8;       // bump to rebuild an early look after changing how picks are made
 const LOCK = 8 * 60;     // 8:00 ET: the morning plan is fixed and alerts go out
 const ENTER = OPEN + 5;  // 9:35 ET: enter once the opening rush settles
 const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
@@ -70,6 +70,17 @@ function evidence(row, call) {
   if (wall && Math.abs(wall.p / row.S - 1) < 0.03) add(false, `${call ? 'Resistance' : 'Support'} close by at ${usd(wall.p)}`, `Price has turned there ${wall.n} times, so the move may stall.`);
   if (floor && Math.abs(floor.p / row.S - 1) < 0.04) add(true, `${call ? 'Support' : 'Resistance'} behind it at ${usd(floor.p)}`, `Price has turned there ${floor.n} times.`);
   return out;
+}
+
+/**
+ * The bar for a long-term trade, all required: a confirmed major pattern, a strong trend
+ * the same way, no pattern pointing the other way, unusual volume or a whale flag behind
+ * it, at least 5% left to the target, and no earnings before expiry.
+ */
+export function exceptional(r, p, expiry) {
+  return p.state === 'confirmed' && WEIGHT[p.id] >= 4 && p.side * r.sig.score >= 60 && r.patterns.every(q => q.side === p.side)
+    && (r.flow?.side === p.side || (r.surge >= 1.5 && r.sig.move1 * p.side > 0)) && r.flow?.side !== -p.side
+    && p.side * (p.target / r.S - 1) >= 0.05 && !(r.earn && r.earn <= expiry);
 }
 
 export class Desk extends DurableObject {
@@ -181,8 +192,10 @@ export class Desk extends DurableObject {
       const call = r.sig.score >= 0, { odds: o, ...c } = modelContract(r.S, r.sig.vol, call, sess.date, left);
       return { sym: r.sym, call, strike: c.strike, expiry: c.expiry, ask: c.ask, hit: o.hit, earn: r.earn && r.earn <= c.expiry ? r.earn : null, pattern: pick.board.find(b => b.sym === r.sym).pattern, past: similarDays(history[r.sym], r.sig.score) };
     });
-    pick.swings = rows.flatMap(r => r.patterns.filter(p => WEIGHT[p.id] >= 3 && p.side * (p.target - r.S) > 0).slice(0, 1).map(p => ({ sym: r.sym, spot: r.S, name: p.name, key: p.id + p.side, state: p.state, level: p.level, target: p.target, earn: r.earn, ...bigSwing(r.S, r.sig.vol, p, sess.date) })))
-      .sort((a, b) => Math.abs(b.move) - Math.abs(a.move)).slice(0, 4);
+    const near = swingExpiry(sess.date), far = monthlyExpiry(sess.date);
+    pick.swings = rows.flatMap(r => r.patterns.filter(p => WEIGHT[p.id] >= 3 && p.side * (p.target - r.S) > 0)
+      .slice(0, 1).map(p => ({ p, long: exceptional(r, p, far) })).map(({ p, long }) => ({ long, sym: r.sym, spot: r.S, name: p.name, key: p.id + p.side, state: p.state, level: p.level, target: p.target, earn: r.earn, ...bigSwing(r.S, r.sig.vol, p, sess.date, long ? far : near) })))
+      .sort((a, b) => b.long - a.long || Math.abs(b.move) - Math.abs(a.move)).slice(0, 4);
 
     const round = x => Math.round(x * 100) / 100;
     for (const r of rows) await this.db.put('chart:' + r.sym, {

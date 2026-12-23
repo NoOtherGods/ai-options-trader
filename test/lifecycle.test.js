@@ -10,7 +10,7 @@ registerHooks({
     return next(spec, ctx);
   },
 });
-const { Desk } = await import('../src/worker.js');
+const { Desk, exceptional } = await import('../src/worker.js');
 
 const DAY = 864e5, utc = s => Date.parse(s + 'Z');
 let now, move, tail;
@@ -58,6 +58,7 @@ async function opened() {
   const p = await at(d, '2026-12-23T14:35:00');
   assert.equal(p.status, 'open');
   assert.equal(p.entry, p.ask);
+  assert.ok(p.swings.every(s => !s.long && s.expiry <= '2027-01-13'));
   assert.deepEqual([p.mode, p.call, p.pattern, p.ideas.length], ['go', true, 'Cup and handle', 10]);
   return d;
 }
@@ -123,4 +124,12 @@ test('whales and real quotes: used when a data key is set', async () => {
   assert.deepEqual([p.real, p.ask], [true, 2]);
   assert.equal((await at(d, '2026-12-23T14:40:00')).entry, 2);
   assert.ok(asked.every(k => k === 'k'));
+});
+
+test('long-term trades need every item on the checklist', () => {
+  const p = { id: 'cup', side: 1, state: 'confirmed', target: 120 };
+  const r = { S: 100, sig: { score: 75, move1: 0.02 }, patterns: [p], surge: 1.8, flow: null, earn: null }, far = '2027-02-19';
+  assert.ok(exceptional(r, p, far));
+  for (const bad of [{ sig: { score: 40, move1: 0.02 } }, { surge: 1 }, { earn: '2027-02-04' }, { patterns: [p, { side: -1 }] }, { flow: { side: -1 } }, { S: 118 }]) assert.ok(!exceptional({ ...r, ...bad }, p, far));
+  assert.ok(!exceptional(r, { ...p, state: 'forming' }, far));
 });

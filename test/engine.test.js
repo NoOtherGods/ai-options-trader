@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { price, solveIv, occ, odds, score, simulate, similarDays, modelContract, weeklyExpiry, monthlyExpiry } from '../src/engine.js';
+import { price, solveIv, occ, odds, score, simulate, similarDays, modelContract, weeklyExpiry, swingExpiry, monthlyExpiry } from '../src/engine.js';
 import { detect } from '../src/patterns.js';
 import { runLab } from '../src/lab.js';
 import { findWhales } from '../src/flow.js';
@@ -79,6 +79,8 @@ test('contract: weekly expiry skips holidays, strike is near the money', () => {
   assert.equal(weeklyExpiry('2027-01-04'), '2027-01-08');
   assert.equal(weeklyExpiry('2027-01-07'), '2027-01-15');
   assert.equal(monthlyExpiry('2026-12-23'), '2027-02-19');
+  assert.equal(swingExpiry('2026-12-23'), '2027-01-08');
+  assert.equal(swingExpiry('2027-03-05'), '2027-03-25'); // Good Friday
   assert.equal(occ('AMZN', '2026-12-31', true, 275), 'AMZN261231C00275000');
   assert.ok(Math.abs(solveIv(price(100, 102, 4, 0.45, true), 100, 102, 4, true) - 0.45) < 1e-4);
   const c = modelContract(183, 0.4, false, '2027-01-04');
