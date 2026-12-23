@@ -1,0 +1,12 @@
+{
+  "name": "first-bell",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "ai": { "binding": "AI" },
+  "durable_objects": { "bindings": [{ "name": "DESK", "class_name": "Desk" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Desk"] }],
+  // Every 5 minutes, 11:00-22:59 UTC on weekdays: covers 7am ET to the close in both EST and EDT.
+  "triggers": { "crons": ["*/5 11-22 * * MON-FRI"] },
+  "observability": { "enabled": true }
+}
