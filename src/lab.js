@@ -1,6 +1,6 @@
 // Strategy comparison. Rules are ranked on the older 60% of five years and then
 // reported on the newer 40%, which plays no part in the choice.
-import { score, simulate } from './engine.js';
+import { score, simulate, TARGET } from './engine.js';
 import { detect, WEIGHT } from './patterns.js';
 
 const net = (pats, ids) => pats.reduce((s, p) => s + (p.state === 'confirmed' && (!ids || ids.includes(p.id)) ? p.side * WEIGHT[p.id] : 0), 0);
@@ -28,10 +28,10 @@ export function summary(rows) {
   const n = rows.length, share = f => (n ? rows.filter(f).length / n : 0);
   let run = 0, streak = 0;
   for (const r of rows) { run = r.pnl < 0 ? run + 1 : 0; streak = Math.max(streak, run); }
-  return { n, streak, hit: share(r => r.pnl >= 0.3), win: share(r => r.pnl > 0), avg: n ? rows.reduce((a, r) => a + r.pnl, 0) / n : 0, best: n ? rows.reduce((a, r) => a + r.best, 0) / n : 0 };
+  return { n, streak, hit: share(r => r.pnl >= TARGET), win: share(r => r.pnl > 0), avg: n ? rows.reduce((a, r) => a + r.pnl, 0) / n : 0 };
 }
 
-export function runLab(history, holds = [1]) {
+export function runLab(history) {
   const names = Object.keys(history), read = {}, at = {}, dates = new Set();
   for (const sym of names) {
     read[sym] = readings(history[sym], 210);
@@ -39,21 +39,21 @@ export function runLab(history, holds = [1]) {
     history[sym].slice(210).forEach(b => dates.add(b.date));
   }
   const days = [...dates].sort(), split = days[Math.floor(days.length * 0.6)], rules = [];
-  for (const hold of holds) for (const [id, r] of Object.entries(RULES)) {
+  for (const [id, r] of Object.entries(RULES)) {
     const rows = [];
     for (const date of days) {
       let top = null;
       for (const sym of names) {
         const i = at[sym].get(date);
-        if (i === undefined || !read[sym][i] || i + hold > history[sym].length) continue;
+        if (i === undefined || !read[sym][i]) continue;
         const v = r.f(read[sym][i].s, read[sym][i].p);
         if (v && (!top || Math.abs(v) > Math.abs(top.v))) top = { sym, i, v };
       }
       if (!top) continue;
-      const args = [history[top.sym].slice(top.i, top.i + hold), read[top.sym][top.i].s.vol, top.v > 0];
-      rows.push({ date, sym: top.sym, call: args[2], pnl: simulate(...args), best: simulate(...args, true) });
+      const args = [history[top.sym][top.i], read[top.sym][top.i].s.vol, top.v > 0];
+      rows.push({ date, sym: top.sym, call: args[2], pnl: simulate(...args) });
     }
-    rules.push({ id, hold, name: r.name, how: r.how, old: summary(rows.filter(x => x.date < split)), fresh: summary(rows.filter(x => x.date >= split)), rows: rows.filter(x => x.date >= split) });
+    rules.push({ id, name: r.name, how: r.how, old: summary(rows.filter(x => x.date < split)), fresh: summary(rows.filter(x => x.date >= split)), rows: rows.filter(x => x.date >= split) });
   }
   return { split, from: days[0], to: days.at(-1), total: days.length, rules };
 }

@@ -2,7 +2,7 @@
 // trading-day time (252 a year) and volatility estimated from recent share prices.
 import { addDay, isTradingDay, tradingDaysBetween } from './calendar.js';
 
-export const TARGET = 0.30, STOP = 0.30;
+export const TARGET = 0.5; // no stop: a trade ends at the target or at the close
 export const INTRADAY = 0.75; // share of a day's variance that falls between open and close
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 
@@ -62,7 +62,7 @@ function rng(seed) { // mulberry32, so the same quote always gives the same odds
  * Odds for one session: buy at the ask, sell at the bid. The share price follows a
  * driftless walk at the option's assumed volatility, i.e. the signal gets no credit.
  */
-export function odds({ S, K, days, iv, call, bid, ask, sessionLeft = 1, paths = 2500, stop = STOP }) {
+export function odds({ S, K, days, iv, call, bid, ask, sessionLeft = 1, paths = 2500 }) {
   const steps = 78, dt = INTRADAY * sessionLeft / steps, sd = iv * Math.sqrt(dt / 252);
   const half = (ask - bid) / 2, r = rng(12345), best = [], ends = [];
   let ev = 0;
@@ -73,15 +73,14 @@ export function odds({ S, K, days, iv, call, bid, ask, sessionLeft = 1, paths = 
       x *= Math.exp(sd * z - sd * sd / 2);
       pnl = Math.max(price(x, K, days - dt * i, iv, call) - half, 0) / ask - 1;
       if (pnl > top) top = pnl;
-      if (out === null && pnl >= TARGET) out = TARGET;
-      if (pnl <= -stop) { out ??= -stop; break; }
+      if (out === null && pnl >= TARGET) out = pnl; // capping at TARGET here would bias ev, since steps overshoot it
     }
     best.push(top); ends.push(out ?? pnl); ev += out ?? pnl;
   }
   const share = f => f.length / paths;
   return {
     hit: share(best.filter(b => b >= TARGET)),
-    stopped: share(ends.filter(e => e <= -stop)),
+    halved: share(ends.filter(e => e <= -0.5)),
     ev: ev / paths,
     curve: Array.from({ length: 20 }, (_, i) => (i + 1) * 5)
       .map(t => ({ t, p: share(best.filter(b => b >= t / 100)) })),
@@ -156,22 +155,12 @@ export function bigSwing(S, realised, p, date, expiry) {
 }
 
 /**
- * Modelled result of buying at the first bar's open and holding through the last bar.
- * Option prices are modelled: at the money, 5 trading days left at entry, 2% cost each
- * way. Leaves at +30%, at -30% (or the open, if it gaps past the stop), or at the final
- * close. If one day touches both exits it counts as a stop, or as a win when `kind` is set.
+ * Modelled result of buying at one day's open. Option prices are modelled: at the money,
+ * 5 trading days left at entry, 2% cost each way. Sells at the target or at the close.
  */
-export function simulate(bars, realised, call, kind = false) {
-  const K = bars[0].open, iv = assumedVol(realised), ask = price(K, K, 5, iv, call) * 1.02;
-  const at = (x, d) => price(x, K, d, iv, call) * 0.98 / ask - 1, done = x => Math.round(Math.max(x, -1) * 1000) / 1000;
-  let last = 0;
-  for (let i = 0; i < bars.length; i++) {
-    const { open, high, low, close } = bars[i], T = 5 - i;
-    if (i) { const gap = at(open, T); if (gap <= -STOP) return done(gap); if (gap >= TARGET) return done(gap); }
-    const hit = at(call ? high : low, T - INTRADAY / 2) >= TARGET;
-    if (at(call ? low : high, T - INTRADAY / 2) <= -STOP) return hit && kind ? TARGET : -STOP;
-    if (hit) return TARGET;
-    last = at(close, T - INTRADAY);
-  }
-  return done(last);
+export function simulate({ open, high, low, close }, realised, call) {
+  const iv = assumedVol(realised), ask = price(open, open, 5, iv, call) * 1.02;
+  const at = (x, d) => price(x, open, d, iv, call) * 0.98 / ask - 1;
+  if (at(call ? high : low, 5 - INTRADAY / 2) >= TARGET) return TARGET;
+  return Math.round(Math.max(at(close, 5 - INTRADAY), -1) * 1000) / 1000;
 }

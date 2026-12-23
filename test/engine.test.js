@@ -45,14 +45,13 @@ test('lab: strategies never see the day they trade', () => {
   assert.deepEqual(rows(a), rows(b));
 });
 
-test('simulate: target, stop, both in one day, and an overnight gap', () => {
+test('simulate: sells at the target or the close, with no stop', () => {
   const day = (open, high, low, close) => ({ open, high, low, close });
-  assert.equal(simulate([day(100, 104, 100, 103)], 0.3, true), 0.3);
-  assert.equal(simulate([day(100, 100, 96, 97)], 0.3, true), -0.3);
-  assert.equal(simulate([day(100, 104, 96, 100)], 0.3, true), -0.3);
-  assert.equal(simulate([day(100, 104, 96, 100)], 0.3, true, true), 0.3);
-  assert.equal(simulate([day(100, 100, 96, 97)], 0.3, false), 0.3);
-  assert.ok(simulate([day(100, 100.2, 99.9, 100), day(94, 95, 93, 94)], 0.3, true) < -0.5);
+  assert.equal(simulate(day(100, 107, 100, 103), 0.3, true), 0.5);
+  assert.equal(simulate(day(100, 100, 93, 97), 0.3, false), 0.5);
+  assert.equal(simulate(day(100, 107, 93, 100), 0.3, true), 0.5);
+  assert.ok(simulate(day(100, 100, 93, 93), 0.3, true) < -0.6);
+  assert.ok(simulate(day(100, 101, 93, 100), 0.3, true) > -0.3); // dipped, then recovered
 });
 
 test('patterns: finds a drawn cup and handle, and its mirror image', () => {

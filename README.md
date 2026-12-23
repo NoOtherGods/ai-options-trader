@@ -28,5 +28,5 @@ Nothing passed; see `study/result.json`. Those exam dates are now used up: a new
 
 ## Limits
 
-30% is each trade's target, not an expected return: every rule in the lab lost money on average.
+Trades sell at +50% or at the close, with no stop, so one can lose everything. 50% is the target, not an expected return: every rule in the lab lost money on average.
 Free-plan caps: 80 AI chats a day, 20 push alerts a morning. Education only, not financial advice.

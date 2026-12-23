@@ -72,20 +72,22 @@ async function opened() {
   return d;
 }
 
-test('target: fills at exactly +30% and is logged once', async () => {
+test('target: fills at exactly +50% and is logged once', async () => {
   const d = await opened();
   const p = await at(d, '2026-12-23T15:00:00', 0.06);
-  assert.deepEqual([p.status, p.reason, p.pnl], ['closed', 'target', 0.3]);
+  assert.deepEqual([p.status, p.reason, p.pnl], ['closed', 'target', 0.5]);
   await at(d, '2026-12-23T15:05:00', -0.06);
   const { log } = await d.state();
   assert.equal(log.length, 1);
-  assert.equal(log[0].pnl, 0.3);
+  assert.equal(log[0].pnl, 0.5);
 });
 
-test('stop: records the real fill, which can be worse than -30%', async () => {
-  const p = await at(await opened(), '2026-12-23T15:00:00', -0.06);
-  assert.equal(p.reason, 'stop');
-  assert.ok(p.pnl < -0.3);
+test('no stop: a big dip stays open and the close records the full loss', async () => {
+  const d = await opened();
+  assert.equal((await at(d, '2026-12-23T15:00:00', -0.06)).status, 'open');
+  const p = await at(d, '2026-12-23T21:00:00', -0.06);
+  assert.equal(p.reason, 'time');
+  assert.ok(p.pnl < -0.5);
 });
 
 test('time exit at the close, then the next session gets a new pick', async () => {

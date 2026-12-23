@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import page from '../public/index.html';
 import icon from '../public/icon.bin';
 import { session, et, OPEN, tradingDaysBetween } from './calendar.js';
-import { score, modelContract, modelQuote, bigSwing, swingExpiry, monthlyExpiry, solveIv, occ, odds, life, TARGET, STOP, INTRADAY } from './engine.js';
+import { score, modelContract, modelQuote, bigSwing, swingExpiry, monthlyExpiry, solveIv, occ, odds, life, TARGET, INTRADAY } from './engine.js';
 import { detect, levels, WEIGHT } from './patterns.js';
 import { runLab, RULES } from './lab.js';
 import { checklist, CHECKS } from './checklist.js';
@@ -16,7 +16,7 @@ import { NAMES, FUNDS, EARNINGS } from './names.js';
 const UNIVERSE = Object.keys(NAMES);
 const MIN_NAMES = 10;     // fewer than this means the price feed is failing
 const RESCAN = 30 * 6e4; // look again this often while no trade qualifies
-const VERSION = 11;       // bump to rebuild an early look after changing how picks are made
+const VERSION = 12;       // bump to rebuild an early look after changing how picks are made
 const LOCK = 8 * 60;     // 8:00 ET: the morning plan is fixed and alerts go out
 const ENTER = OPEN + 5;  // 9:35 ET: enter once the opening rush settles
 const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
@@ -299,7 +299,7 @@ export class Desk extends DurableObject {
     const rule = lab.rules.find(r => r.id === lab.live), base = STUDY.patterns.find(t => t.id + t.side === p.patternId);
     const facts = {
       session: p.date, status: p.status,
-      trade: p.mode === 'none' ? { none: p.thesis, suggestion_only: `${p.sym} $${p.idea.strike} ${p.call ? 'call' : 'put'}, not a buy signal`, checks: CHECKS.map(([k, , t]) => `${t}: ${p.check.ok[k] === null ? 'unknown' : p.check.ok[k] ? 'yes' : 'no'}`), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}`) } : { ticker: p.sym, type: p.call ? 'call' : 'put', strike: p.strike, expiry: p.expiry, price: p.entry ?? p.ask, start: 'after the open', take_profit: '+30%', stop: '-30%', time_exit: 'the close', chance_of_30_percent: pct(p.odds.hit, 0), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}. ${e.text}`), next_earnings: p.earn ?? 'none known', headlines: p.news.map(n => n.title) },
+      trade: p.mode === 'none' ? { none: p.thesis, suggestion_only: `${p.sym} $${p.idea.strike} ${p.call ? 'call' : 'put'}, not a buy signal`, checks: CHECKS.map(([k, , t]) => `${t}: ${p.check.ok[k] === null ? 'unknown' : p.check.ok[k] ? 'yes' : 'no'}`), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}`) } : { ticker: p.sym, type: p.call ? 'call' : 'put', strike: p.strike, expiry: p.expiry, price: p.entry ?? p.ask, start: 'after the open', take_profit: '+50%', stop: 'none, so the whole amount can be lost', time_exit: 'the close', chance_of_50_percent: pct(p.odds.hit, 0), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}. ${e.text}`), next_earnings: p.earn ?? 'none known', headlines: p.news.map(n => n.title) },
       pattern_history: base ? `${base.name}: right ${pct(base.right, 0)} of ${base.n} times over five sessions, against ${pct(base.side > 0 ? STUDY.up : 1 - STUDY.up, 0)} on any day` : 'not measured',
       policy: `A buy signal needs all ${CHECKS.length} checks to pass; anything else is only a suggestion. A buy signal is still not a sure thing. Whale flags are unproven; the site is logging them to find out.`,
       hundred: `The latest ${HUNDRED.last.n} past trades that passed every check history allows (heavy share volume stood in for whale flags) averaged ${pct(HUNDRED.last.avg)}; ${pct(HUNDRED.last.win, 0)} gained.`,
@@ -365,9 +365,8 @@ export class Desk extends DurableObject {
     const pnl = bid / p.entry - 1;
     if (at > p.marks.at(-1).at) p.marks.push({ at, bid, pnl });
     Object.assign(p, { bid, ask, spot: S, quoteAt: at });
-    // A target is a resting limit order, so it fills at the limit; a stop fills at whatever is bid.
+    // A target is a resting limit order, so it fills at the limit. There is no stop.
     if (pnl >= TARGET) return this.close(p, TARGET, now, 'target');
-    if (pnl <= -STOP) return this.close(p, pnl, now, 'stop');
     if (end) return this.close(p, pnl, now, 'time');
     await this.db.put('pick', p);
   }
