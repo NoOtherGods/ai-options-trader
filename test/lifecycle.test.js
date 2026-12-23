@@ -13,7 +13,7 @@ registerHooks({
 const { Desk, exceptional } = await import('../src/worker.js');
 
 const DAY = 864e5, utc = s => Date.parse(s + 'Z');
-let now, move, tail;
+let now, move, tail, blank = false;
 let quote = () => { const mid = 2 * Math.max(0.1, 1 + move * 20); return { bp: mid * 0.99, ap: mid * 1.01 }; };
 Date.now = () => now;
 console.error = () => {};
@@ -35,6 +35,7 @@ globalThis.fetch = async (u, o) => {
     return Response.json({ quotes: Object.fromEntries(new URL(u).searchParams.get('symbols').split(',').map(k => [k, quote()])) });
   }
   const v = closes(), q = { open: v, close: v, high: v.map(c => c * 1.002), low: v.map(c => c * 0.998) };
+  if (blank) q.close = [...v.slice(0, -1), null];
   const timestamp = v.map((_, i) => (utc('2026-12-22T14:30:00') - (v.length - 1 - i) * DAY) / 1000);
   return Response.json({ chart: { result: [{ meta: { regularMarketPrice: v.at(-1) * (1 + move), regularMarketTime: now / 1000 }, timestamp, indicators: { quote: [q] } }] } });
 };
@@ -131,6 +132,15 @@ test('flags are logged after the open and scored at the close', async () => {
   assert.deepEqual([Object.keys(day.names).length, day.done], [12, [1]]);
   assert.equal(one.n, 0); // every fake name is flagged, so there is nothing to compare with
   assert.ok(day.names.META.out[1].S > day.names.META.S);
+});
+
+test('a blank newest close is filled from the last price', async () => {
+  tail = [101];
+  blank = true;
+  const d = desk();
+  await at(d, '2026-12-23T02:00:00');
+  blank = false;
+  assert.deepEqual((await d.chart('SPY')).bars.at(-1).filter((_, i) => i === 0 || i === 4), ['2026-12-22', 101]);
 });
 
 test('long-term trades need every item on the checklist', () => {

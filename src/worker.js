@@ -16,7 +16,7 @@ import { NAMES, FUNDS, EARNINGS } from './names.js';
 const UNIVERSE = Object.keys(NAMES);
 const MIN_NAMES = 10;     // fewer than this means the price feed is failing
 const RESCAN = 30 * 6e4; // look again this often while no trade qualifies
-const VERSION = 10;       // bump to rebuild an early look after changing how picks are made
+const VERSION = 11;       // bump to rebuild an early look after changing how picks are made
 const LOCK = 8 * 60;     // 8:00 ET: the morning plan is fixed and alerts go out
 const ENTER = OPEN + 5;  // 9:35 ET: enter once the opening rush settles
 const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
@@ -33,6 +33,9 @@ const yahoo = async path => {
 /** Latest share price and daily candles. */
 async function market(sym, range = '5d') {
   const { meta, timestamp, indicators } = (await yahoo(`/v8/finance/chart/${sym}?range=${range}&interval=1d`)).chart.result[0], q = indicators.quote[0];
+  // Overnight the feed can leave the newest day's close blank; the last price is that close.
+  const n = timestamp.length - 1;
+  if (q.close[n] == null && et(meta.regularMarketTime * 1000).date === et(timestamp[n] * 1000).date) q.close[n] = meta.regularMarketPrice;
   const bars = timestamp.map((t, i) => ({ date: et(t * 1000).date, open: q.open[i], high: q.high[i], low: q.low[i], close: q.close[i], volume: q.volume?.[i] ?? 0 }))
     .filter(b => b.open > 0 && b.high > 0 && b.low > 0 && b.close > 0);
   return { S: meta.regularMarketPrice, at: meta.regularMarketTime * 1000, bars };
