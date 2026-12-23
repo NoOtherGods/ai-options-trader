@@ -14,6 +14,7 @@ const { Desk, exceptional } = await import('../src/worker.js');
 
 const DAY = 864e5, utc = s => Date.parse(s + 'Z');
 let now, move, tail;
+let quote = () => { const mid = 2 * Math.max(0.1, 1 + move * 20); return { bp: mid * 0.99, ap: mid * 1.01 }; };
 Date.now = () => now;
 console.error = () => {};
 
@@ -29,9 +30,9 @@ const near = new Date(utc('2026-12-31T12:00:00')).toISOString().slice(0, 10), as
 globalThis.fetch = async (u, o) => {
   if (String(u).includes('alpaca.markets')) {
     asked.push(o.headers['apca-api-key-id']);
-    if (u.includes('/snapshots/')) return Response.json({ snapshots: { X: { dailyBar: { t: '2026-12-22T05:00:00Z', v: 9000, vw: 4, c: 4 } }, OLD: { dailyBar: { t: '2026-12-18T05:00:00Z', v: 9000, vw: 4 } } }, next_page_token: null });
-    if (u.includes('/contracts')) return Response.json({ option_contracts: ['X', 'OLD'].map(symbol => ({ symbol, type: 'call', strike_price: '100', expiration_date: near, open_interest: '300' })), next_page_token: null });
-    return Response.json({ quotes: Object.fromEntries([[new URL(u).searchParams.get('symbols'), { bp: 1.9, ap: 2 }]]) });
+    if (u.includes('/snapshots/')) return Response.json({ snapshots: { X: { dailyBar: { t: '2026-12-22T05:00:00Z', v: 90000, vw: 4, c: 4 } }, OLD: { dailyBar: { t: '2026-12-18T05:00:00Z', v: 9000, vw: 4 } } }, next_page_token: null });
+    if (u.includes('/contracts')) return Response.json({ option_contracts: ['X', 'OLD'].map(symbol => ({ symbol, type: 'call', strike_price: '110', expiration_date: near, open_interest: '300' })), next_page_token: null });
+    return Response.json({ quotes: Object.fromEntries(new URL(u).searchParams.get('symbols').split(',').map(k => [k, quote()])) });
   }
   const v = closes(), q = { open: v, close: v, high: v.map(c => c * 1.002), low: v.map(c => c * 0.998) };
   const timestamp = v.map((_, i) => (utc('2026-12-22T14:30:00') - (v.length - 1 - i) * DAY) / 1000);
@@ -40,7 +41,7 @@ globalThis.fetch = async (u, o) => {
 
 function desk() {
   const m = new Map(), d = new Desk({}, {});
-  d.env = {}; d.busy = null;
+  d.env = { ALPACA_KEY: 'k', ALPACA_SECRET: 's' }; d.busy = null;
   d.db = {
     get: async k => structuredClone(m.get(k)), put: async (k, v) => void m.set(k, structuredClone(v)), delete: async k => m.delete(k),
     list: async ({ prefix }) => new Map([...m].filter(([k]) => k.startsWith(prefix)).reverse()),
@@ -49,17 +50,24 @@ function desk() {
 }
 const at = async (d, time, m = 0) => { now = utc(time); move = m; await d.tick(); return (await d.db.get('pick')); };
 
+async function flows(d) { // the first look stores charts, then four runs cover all twelve names
+  await at(d, '2026-12-23T02:00:00');
+  for (const m of ['05', '10', '15', '20']) await at(d, `2026-12-23T11:${m}:00`);
+}
+
 async function opened() {
   tail = [101];
   const d = desk();
-  assert.equal((await at(d, '2026-12-23T02:00:00')).status, 'preview');
+  await flows(d);
+  assert.equal((await d.db.get('pick')).mode, 'none');
   assert.equal((await at(d, '2026-12-23T13:00:00')).status, 'planned');
   assert.equal((await at(d, '2026-12-23T14:32:00')).status, 'planned');
   const p = await at(d, '2026-12-23T14:35:00');
   assert.equal(p.status, 'open');
   assert.equal(p.entry, p.ask);
-  assert.ok(p.swings.every(s => !s.long && s.expiry <= '2027-01-13'));
-  assert.deepEqual([p.mode, p.call, p.pattern, p.ideas.length], ['go', true, 'Cup and handle', 10]);
+  assert.ok(p.swings.every(s => s.expiry === (s.long ? '2027-02-19' : '2027-01-08')));
+  assert.ok(p.swings.length === 4 && p.swings.every(s => s.buy));
+  assert.deepEqual([p.mode, p.call, p.pattern, p.check.passed], ['go', true, 'Cup and handle', 6]);
   return d;
 }
 
@@ -93,43 +101,42 @@ test('a trade left open by an outage is settled before it is replaced', async ()
   assert.equal((await d.state()).log.length, 1);
 });
 
-test('trigger: nothing is bought until price crosses the level', async () => {
-  tail = [];
-  const d = desk(), p = await at(d, '2026-12-23T13:00:00');
-  assert.deepEqual([p.mode, p.status, p.pattern], ['trigger', 'planned', 'Cup and handle']);
-  assert.equal((await at(d, '2026-12-23T14:40:00', 0.01)).status, 'planned');
-  const o = await at(d, '2026-12-23T15:00:00', 0.03);
-  assert.equal(o.status, 'open');
-  assert.ok(o.spot > o.trigger);
-});
-
-test('trigger: a signal that never comes is not logged as a trade', async () => {
-  tail = [];
+test('no trade without the data key, and no alert or log entry', async () => {
+  tail = [101];
   const d = desk();
-  await at(d, '2026-12-23T13:00:00');
-  assert.equal((await at(d, '2026-12-23T20:05:00')).status, 'missed');
+  d.env = {};
+  const p = await at(d, '2026-12-23T13:00:00');
+  assert.deepEqual([p.mode, p.status, p.check.ok.whale, p.check.ok.price, p.ask], ['none', 'none', null, null, undefined]);
+  assert.ok(p.idea.ask > 0 && p.swings.every(s => !s.buy && !s.long));
+  assert.equal((await at(d, '2026-12-23T15:00:00')).status, 'none');
+  await at(d, '2026-12-23T21:15:00');
   assert.equal((await d.state()).log.length, 0);
 });
 
-test('whales and real quotes: used when a data key is set', async () => {
+test('a name that starts to qualify during the day becomes a trade', async () => {
   tail = [101];
-  const d = desk();
-  d.env = { ALPACA_KEY: 'k', ALPACA_SECRET: 's' };
-  await at(d, '2026-12-23T02:00:00');
-  for (const m of ['05', '10', '15', '20']) await at(d, `2026-12-23T11:${m}:00`);
-  const f = (await d.chart('SPY')).flow;
-  assert.deepEqual([f.seen, f.side, f.top[0].volume, f.top[0].oi], [1, 0, 9000, 300]); // $3.6M is below the fund bar
-  const p = await at(d, '2026-12-23T13:00:00');
-  assert.ok(p.evidence.some(e => e.whale && e.ok));
-  assert.deepEqual([p.real, p.ask], [true, 2]);
-  assert.equal((await at(d, '2026-12-23T14:40:00')).entry, 2);
-  assert.ok(asked.every(k => k === 'k'));
+  const d = desk(), was = quote;
+  await flows(d);
+  quote = () => ({ bp: 1, ap: 2 }); // the gap is too wide before the open
+  assert.equal((await at(d, '2026-12-23T13:00:00')).status, 'none');
+  quote = was;
+  assert.equal((await at(d, '2026-12-23T14:45:00')).status, 'open');
+});
+
+test('flags are logged after the open and scored at the close', async () => {
+  const d = await opened();
+  await at(d, '2026-12-23T14:50:00');
+  await at(d, '2026-12-23T20:50:00', 0.005);
+  const [one] = (await d.state()).flags, day = await d.db.get('obs:2026-12-23');
+  assert.deepEqual([Object.keys(day.names).length, day.done], [12, [1]]);
+  assert.equal(one.n, 0); // every fake name is flagged, so there is nothing to compare with
+  assert.ok(day.names.META.out[1].S > day.names.META.S);
 });
 
 test('long-term trades need every item on the checklist', () => {
   const p = { id: 'cup', side: 1, state: 'confirmed', target: 120 };
   const r = { S: 100, sig: { score: 75, move1: 0.02 }, patterns: [p], surge: 1.8, flow: null, earn: null }, far = '2027-02-19';
   assert.ok(exceptional(r, p, far));
-  for (const bad of [{ sig: { score: 40, move1: 0.02 } }, { surge: 1 }, { earn: '2027-02-04' }, { patterns: [p, { side: -1 }] }, { flow: { side: -1 } }, { S: 118 }]) assert.ok(!exceptional({ ...r, ...bad }, p, far));
+  for (const bad of [{ sig: { score: 40 } }, { earn: '2027-02-04' }, { S: 118 }]) assert.ok(!exceptional({ ...r, ...bad }, p, far));
   assert.ok(!exceptional(r, { ...p, state: 'forming' }, far));
 });

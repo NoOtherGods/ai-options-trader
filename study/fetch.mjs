@@ -18,7 +18,7 @@ async function worker() {
     try {
       const { stdout } = await run('curl', ['-sS', '-m', '25', '-A', 'Mozilla/5.0 (compatible; first-bell)', `https://query1.finance.yahoo.com/v8/finance/chart/${s}?range=10y&interval=1d`], { maxBuffer: 1e8 });
       const r = JSON.parse(stdout).chart.result[0], q = r.indicators.quote[0];
-      const b = r.timestamp.map((t, i) => ({ date: new Date(t * 1000).toISOString().slice(0, 10), open: q.open[i], high: q.high[i], low: q.low[i], close: q.close[i] })).filter(x => x.open > 0 && x.high > 0 && x.low > 0 && x.close > 0);
+      const b = r.timestamp.map((t, i) => ({ date: new Date(t * 1000).toISOString().slice(0, 10), open: q.open[i], high: q.high[i], low: q.low[i], close: q.close[i], volume: q.volume[i] ?? 0 })).filter(x => x.open > 0 && x.high > 0 && x.low > 0 && x.close > 0);
       if (b.length < 500 || b.at(-1).date < '2026-12-01') throw new Error(`${b.length} bars to ${b.at(-1)?.date}`);
       H[s] = b;
     } catch (e) { failed.push(`${s}: ${e.message.slice(0, 80)}`); }

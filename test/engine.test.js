@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { price, solveIv, occ, odds, score, simulate, similarDays, modelContract, weeklyExpiry, swingExpiry, monthlyExpiry } from '../src/engine.js';
+import { price, solveIv, occ, odds, score, simulate, modelContract, weeklyExpiry, swingExpiry, monthlyExpiry } from '../src/engine.js';
 import { detect } from '../src/patterns.js';
 import { runLab } from '../src/lab.js';
 import { findWhales } from '../src/flow.js';
+import { checklist } from '../src/checklist.js';
+import { flagStats } from '../src/flaglog.js';
 import { validEndpoint } from '../src/push.js';
 import { session, et, etToMs, tradingDaysBetween } from '../src/calendar.js';
 
@@ -68,12 +70,6 @@ test('patterns: finds a drawn cup and handle, and its mirror image', () => {
   assert.equal(detect(make([...path, 101])).find(p => p.id === 'cup').state, 'confirmed');
 });
 
-test('similar days: counts every match and ignores the other side', () => {
-  const up = bars(300, 0.006), r = similarDays(up, 60);
-  assert.ok(r.n > 50 && r.win >= 0 && r.win <= 1);
-  assert.ok(similarDays(up, -60).n < r.n / 5);
-});
-
 test('contract: weekly expiry skips holidays, strike is near the money', () => {
   assert.equal(weeklyExpiry('2026-12-23'), '2026-12-31'); // Jan 1 is a holiday
   assert.equal(weeklyExpiry('2027-01-04'), '2027-01-08');
@@ -96,13 +92,32 @@ test('calendar: holidays, early close, DST', () => {
   for (const d of ['2027-01-05', '2027-07-06']) assert.deepEqual(et(etToMs(d, 570)), { date: d, min: 570 });
 });
 
-test('whales: needs new interest, real money and a clear side', () => {
-  const c = x => ({ call: true, strike: 280, expiry: '2027-01-08', volume: 5000, oi: 400, price: 3, ...x });
-  const w = findWhales([c(), c({ strike: 285, oi: 9000 }), c({ strike: 290, price: 0.05 })]);
-  assert.deepEqual([w.side, w.count, w.calls], [1, 1, 1_500_000]);
-  assert.equal(findWhales([c({ call: false })]).side, -1);
-  assert.equal(findWhales([c(), c({ call: false })]).side, 0);
-  assert.equal(findWhales([c()], true).side, 0);
+test('whales: strong flags need near-dated, out-of-the-money money', () => {
+  const c = x => ({ call: true, strike: 280, expiry: '2026-12-31', volume: 5000, oi: 400, price: 3, ...x }), find = (l, fund) => findWhales(l, 270, '2026-12-23', fund);
+  const w = find([c(), c({ strike: 285, oi: 9000 }), c({ strike: 290, price: 0.05 })]);
+  assert.deepEqual([w.side, w.strong, w.count, w.calls], [1, true, 1, 1_500_000]);
+  assert.deepEqual([find([c({ strike: 260 })]).side, find([c({ strike: 260 })]).strong], [1, false]);
+  assert.equal(find([c({ expiry: '2027-01-12' })]).strong, false);
+  const put = c({ call: false, strike: 260 });
+  assert.deepEqual([find([put]).side, find([put]).strong, find([{ ...put, price: 5 }]).strong], [-1, false, true]);
+  assert.equal(find([c(), put]).side, 0);
+  assert.equal(find([c()], true).side, 0);
+});
+
+test('checklist: all six must pass, and unknown is not a pass', () => {
+  const p = { id: 'cup', side: 1, state: 'confirmed' }, c = { expiry: '2026-12-31', quote: { bid: 1.95, ask: 2 } };
+  const r = { sig: { score: 60 }, patterns: [p], flow: { side: 1, strong: true }, earn: '2027-02-04', fund: false };
+  assert.ok(checklist(r, 1, c).all);
+  for (const bad of [{ sig: { score: 30 } }, { patterns: [p, { side: -1 }] }, { patterns: [{ ...p, state: 'forming' }] }, { flow: { side: 1, strong: false } }, { flow: null }, { earn: '2026-12-30' }, { earn: null }]) assert.equal(checklist({ ...r, ...bad }, 1, c).all, false);
+  assert.equal(checklist(r, 1, { ...c, quote: null }).ok.price, null);
+  assert.equal(checklist(r, 1, { ...c, quote: { bid: 1.8, ask: 2 } }).ok.price, false);
+});
+
+test('flag log: compares flagged names with unflagged ones from the same day', () => {
+  const n = (side, strong, S1, call) => ({ side, strong, S: 100, call: { ask: 2 }, put: null, out: { 1: { S: S1, call, put: null } } });
+  const [one, five] = flagStats([{ names: { A: n(1, true, 103, 3), B: n(0, false, 101, 2), C: n(0, false, 99, 1) } }]);
+  assert.deepEqual([one.n, +one.stock.toFixed(4), one.otherStock, one.option, one.otherOption], [1, 0.03, 0, 0.5, -0.25]);
+  assert.equal(five.n, 0);
 });
 
 test('push: only real push services are accepted', () => {

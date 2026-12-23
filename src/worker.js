@@ -1,18 +1,22 @@
 import { DurableObject } from 'cloudflare:workers';
 import page from '../public/index.html';
 import icon from '../public/icon.bin';
-import { session, et, addDay, OPEN } from './calendar.js';
-import { score, modelContract, modelQuote, bigSwing, swingExpiry, monthlyExpiry, solveIv, occ, similarDays, odds, life, TARGET, STOP, INTRADAY } from './engine.js';
+import { session, et, OPEN, tradingDaysBetween } from './calendar.js';
+import { score, modelContract, modelQuote, bigSwing, swingExpiry, monthlyExpiry, solveIv, occ, odds, life, TARGET, STOP, INTRADAY } from './engine.js';
 import { detect, levels, WEIGHT } from './patterns.js';
 import { runLab, RULES } from './lab.js';
+import { checklist, CHECKS } from './checklist.js';
+import { flagStats, HORIZONS } from './flaglog.js';
 import { push, newKeys, validEndpoint, SERVICE_WORKER, MANIFEST } from './push.js';
+import { HUNDRED } from './hundred.js';
 import { STUDY } from './study.js';
 import { readFlow } from './flow.js';
 import { NAMES, FUNDS, EARNINGS } from './names.js';
 
 const UNIVERSE = Object.keys(NAMES);
-const IDEAS = 10;
-const VERSION = 8;       // bump to rebuild an early look after changing how picks are made
+const MIN_NAMES = 10;     // fewer than this means the price feed is failing
+const RESCAN = 30 * 6e4; // look again this often while no trade qualifies
+const VERSION = 10;       // bump to rebuild an early look after changing how picks are made
 const LOCK = 8 * 60;     // 8:00 ET: the morning plan is fixed and alerts go out
 const ENTER = OPEN + 5;  // 9:35 ET: enter once the opening rush settles
 const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
@@ -53,15 +57,13 @@ function surge(bars) {
   return v.length === 21 && base ? v.at(-1) / base : null;
 }
 
-/** Whale activity on the trade's side lifts it in the ranking; the other side lowers it. */
-const boost = (row, side) => (row.flow?.side ? (row.flow.side === side ? 1.5 : 0.6) : 1);
 
 /** The case for and against, in plain words, from the chart alone. */
 function evidence(row, call) {
   const s = row.sig, side = call ? 1 : -1, out = [], add = (ok, title, text) => out.push({ ok, title, text });
   for (const p of row.patterns.slice(0, 3)) add(p.side === side, `${p.name}, ${p.state}`, `${p.meaning} ${p.state === 'forming' ? `It confirms ${p.side > 0 ? 'above' : 'below'} ${usd(p.level)}.` : `It aims for ${usd(p.target)}.`}`);
   const f = row.flow, big = f?.top.find(c => c.call === f.side > 0);
-  if (f?.side) out.push({ ok: f.side === side, whale: true, title: `Whale flag: ${money(f.side > 0 ? f.calls : f.puts)} in unusual ${f.side > 0 ? 'calls' : 'puts'}`, text: `The $${big.strike} ${big.call ? 'call' : 'put'} for ${big.expiry} traded ${big.volume.toLocaleString('en-US')} contracts against ${big.oi.toLocaleString('en-US')} open. The feed does not show who was buying.` });
+  if (f?.side) out.push({ ok: f.side === side, whale: true, title: `${f.strong ? 'Whale flag' : 'Weak whale flag'}: ${money(f.side > 0 ? f.calls : f.puts)} in unusual ${f.side > 0 ? 'calls' : 'puts'}`, text: `The $${big.strike} ${big.call ? 'call' : 'put'} for ${big.expiry} traded ${big.volume.toLocaleString('en-US')} contracts against ${big.oi.toLocaleString('en-US')} open. The feed does not show who was buying, and flags are unproven here.` });
   if (row.surge >= 1.5) add(s.move1 * side > 0, `Share volume was ${row.surge.toFixed(1)}x normal`, `Heavy trading on ${s.move1 > 0 ? 'an up' : 'a down'} day hints at big players.`);
   add(s.trend * side > 0, s.trend > 0 ? 'Short-term trend is up' : 'Short-term trend is down', `The 10-day average is ${s.trend > 0 ? 'above' : 'below'} the 30-day average.`);
   add(s.move5 * side > 0, `Moved ${pct(s.move5)} in five sessions`, s.move5 * side > 0 ? 'Recent momentum points the same way as this trade.' : 'Recent momentum points against this trade.');
@@ -72,14 +74,9 @@ function evidence(row, call) {
   return out;
 }
 
-/**
- * The bar for a long-term trade, all required: a confirmed major pattern, a strong trend
- * the same way, no pattern pointing the other way, unusual volume or a whale flag behind
- * it, at least 5% left to the target, and no earnings before expiry.
- */
+/** The extra bar for a long-term contract, on top of the full checklist. */
 export function exceptional(r, p, expiry) {
-  return p.state === 'confirmed' && WEIGHT[p.id] >= 4 && p.side * r.sig.score >= 60 && r.patterns.every(q => q.side === p.side)
-    && (r.flow?.side === p.side || (r.surge >= 1.5 && r.sig.move1 * p.side > 0)) && r.flow?.side !== -p.side
+  return p.state === 'confirmed' && WEIGHT[p.id] >= 4 && p.side * r.sig.score >= 60
     && p.side * (p.target / r.S - 1) >= 0.05 && !(r.earn && r.earn <= expiry);
 }
 
@@ -98,13 +95,15 @@ export class Desk extends DurableObject {
       pick = await this.db.get('pick');
     }
     const log = [...(await this.db.list({ prefix: 'log:', reverse: true, limit: 60 })).values()];
-    return { now: Date.now(), session: sess, pick: pick?.version === VERSION || pick?.status === 'open' ? pick : null, lab: await this.db.get('lab') ?? null, log };
+    return { now: Date.now(), session: sess, pick: pick?.version === VERSION || pick?.status === 'open' ? pick : null, lab: await this.db.get('lab') ?? null, flags: await this.db.get('flagstats') ?? null, checks: CHECKS, connected: this.connected(), log };
   }
 
   async chart(sym) {
     const c = await this.db.get('chart:' + sym);
-    return c && { ...c, flow: await this.db.get('flow:' + sym) ?? null, connected: !!(this.env.ALPACA_KEY && this.env.ALPACA_SECRET) };
+    return c && { ...c, flow: await this.db.get('flow:' + sym) ?? null, connected: this.connected() };
   }
+
+  connected() { return !!(this.env.ALPACA_KEY && this.env.ALPACA_SECRET); }
 
   async update() {
     try {
@@ -112,15 +111,19 @@ export class Desk extends DurableObject {
       let pick = await this.db.get('pick'), scanned = false;
       if (pick?.status === 'open' && pick.date !== sess.date) await this.close(pick, pick.marks.at(-1).pnl, now, 'time');
       const lock = sess.today && sess.min >= LOCK;
-      if (pick?.date !== sess.date || (pick.status === 'preview' && (lock || pick.version !== VERSION))) {
+      const again = pick?.status === 'none' && sess.phase === 'open' && sess.min < sess.close - 60 && now - pick.made >= RESCAN;
+      if (pick?.date !== sess.date || (pick.status === 'preview' && (lock || pick.version !== VERSION)) || again) {
         pick = await this.scan(sess, now);
         scanned = true;
-        if (pick.status !== 'preview') await this.alert();
+        if (pick.status === 'planned') await this.alert();
       }
       if (pick.status === 'planned' && sess.today && sess.min >= ENTER) await this.enter(pick, sess, now);
       else if (pick.status === 'open') await this.mark(pick, sess, now);
       await this.db.delete('failed');
-      if (!scanned) await this.watchWhales(now); // separate run, to stay under the request limit
+      if (!scanned) { // separate run, to stay under the request limit
+        await this.watchWhales(now);
+        await this.recordFlags(sess, now);
+      }
     } catch (e) {
       console.error(e.stack);
       await this.db.put('failed', { at: Date.now(), message: e.message });
@@ -130,7 +133,7 @@ export class Desk extends DurableObject {
 
   /** Refreshes unusual options activity for three names per run, so all twelve take about 20 minutes. */
   async watchWhales(now) {
-    if (!this.env.ALPACA_KEY || !this.env.ALPACA_SECRET) return;
+    if (!this.connected()) return;
     const turn = await this.db.get('turn') ?? 0;
     await this.db.put('turn', (turn + 3) % UNIVERSE.length);
     await Promise.all(UNIVERSE.slice(turn, turn + 3).map(async sym => {
@@ -152,54 +155,59 @@ export class Desk extends DurableObject {
         const done = history[sym] = bars.filter(b => b.date < sess.date), past = done.slice(-210);
         const earn = EARNINGS[sym] >= sess.date ? EARNINGS[sym] : null;
         return {
-          sym, S, at, news, earn, flow: flows.get(sym) ?? null, surge: surge(done), sig: { ...score(past), move1: done.at(-1).close / done.at(-2).close - 1 }, patterns: detect(past), levels: levels(past),
-          // Skip a name that reports the day before, of, or after the session.
-          reports: !!earn && earn >= addDay(sess.date, -1) && earn <= addDay(sess.date),
+          sym, S, at, news, earn, fund: FUNDS.has(sym), flow: flows.get(sym) ?? null, surge: surge(done), sig: { ...score(past), move1: done.at(-1).close / done.at(-2).close - 1 }, patterns: detect(past), levels: levels(past),
         };
       } catch (e) { errors.push(`${sym}: ${e.message}`); return null; }
     }))).filter(Boolean);
-    if (rows.length < IDEAS) throw new Error(`Market data unavailable (${errors[0]})`);
+    if (rows.length < MIN_NAMES) throw new Error(`Market data unavailable (${errors[0]})`);
 
-    // The live rule is whichever did best on the older years; the newer years only grade it.
-    const lab = runLab(history), rule = lab.rules.filter(r => r.old.n >= 100).sort((a, b) => b.old.avg - a.old.avg)[0] ?? lab.rules.find(r => r.id === 'patterns');
-    lab.study = STUDY; lab.live = rule.id; lab.rows = rule.rows;
+    // Only the chart half of the checklist can be backtested; whale history isn't free.
+    const lab = runLab(history), rule = lab.rules.find(r => r.id === 'agree');
+    lab.study = STUDY; lab.hundred = HUNDRED; lab.live = rule.id; lab.rows = rule.rows;
     for (const r of lab.rules) delete r.rows;
 
     const left = sess.today && sess.min > OPEN ? Math.max(0.1, (sess.close - sess.min) / (sess.close - OPEN)) : 1;
-    const clear = rows.filter(r => !r.reports);
-    const go = clear.map(r => ({ r, v: RULES[rule.id].f(r.sig, r.patterns) })).map(x => ({ ...x, v: x.v * boost(x.r, Math.sign(x.v)) })).filter(x => x.v).sort((a, b) => Math.abs(b.v) - Math.abs(a.v))[0];
-    // Otherwise wait for the best pattern that is within 2.5% of confirming, favouring those the trend supports.
-    const wait = clear.flatMap(r => r.patterns.filter(p => p.state === 'forming').map(p => ({ r, p, gap: Math.abs(p.level / r.S - 1) })))
-      .filter(x => x.gap < 0.025 && x.p.side * (x.p.level - x.r.S) >= 0)
-      .map(x => ({ ...x, v: WEIGHT[x.p.id] * (1 - x.gap / 0.03) * (1 + x.p.side * x.r.sig.score / 100) * boost(x.r, x.p.side) })).sort((a, b) => b.v - a.v)[0];
+    for (const r of rows) {
+      r.side = r.sig.score >= 0 ? 1 : -1;
+      r.c = modelContract(r.S, r.sig.vol, r.side > 0, sess.date, left);
+      r.occ = occ(r.sym, r.c.expiry, r.side > 0, r.c.strike);
+    }
+    const quotes = await this.quotes(rows.map(r => r.occ));
+    for (const r of rows) r.check = checklist(r, r.side, { ...r.c, quote: quotes[r.occ] ?? null });
+    const strength = r => Math.abs(RULES.agree.f(r.sig, r.patterns)) + Math.abs(r.sig.score) / 100;
+    rows.sort((a, b) => b.check.passed - a.check.passed || strength(b) - strength(a));
 
-    const status = sess.today && sess.min >= LOCK ? 'planned' : 'preview';
-    let pick = { version: VERSION, date: sess.date, made: now, status, marks: [], rule: rule.id };
-    if (go || wait) {
-      const r = (go ?? wait).r, call = go ? go.v > 0 : wait.p.side > 0, trigger = go ? null : wait.p.level;
-      const lead = go ? r.patterns.find(p => p.side === (call ? 1 : -1) && p.state === 'confirmed') : wait.p;
-      Object.assign(pick, {
-        mode: go ? 'go' : 'trigger', sym: r.sym, call, trigger, pattern: lead?.name ?? null, patternId: lead ? lead.id + lead.side : null,
-        spot: r.S, quoteAt: r.at, signal: r.sig, earn: r.earn, news: r.news, evidence: evidence(r, call),
-        ...await this.contract(r.sym, trigger ?? r.S, r.sig.vol, call, sess.date, left, !trigger),
-      });
+    const top = rows[0], call = top.side > 0, go = top.check.all, lock = sess.today && sess.min >= LOCK;
+    const lead = top.check.lead ?? top.patterns.find(p => p.side === top.side) ?? null;
+    const pick = {
+      version: VERSION, date: sess.date, made: now, status: !lock ? 'preview' : go ? 'planned' : 'none', mode: go ? 'go' : 'none', marks: [],
+      sym: top.sym, call, spot: top.S, quoteAt: top.at, signal: top.sig, earn: top.earn, news: top.news, evidence: evidence(top, call),
+      pattern: lead?.name ?? null, patternId: lead ? lead.id + lead.side : null, check: { ok: top.check.ok, passed: top.check.passed },
+    };
+    if (go) {
+      const q = quotes[top.occ], iv = solveIv((q.bid + q.ask) / 2, top.S, top.c.strike, top.c.days, call) ?? top.c.iv;
+      Object.assign(pick, top.c, q, { iv, real: true, odds: odds({ S: top.S, K: top.c.strike, days: top.c.days, iv, call, ...q, sessionLeft: left }) });
       Object.assign(pick, await this.write(pick));
-    } else Object.assign(pick, { mode: 'none', status: status === 'planned' ? 'none' : status, thesis: 'No chart has a confirmed pattern, and none is close to confirming. Forcing a trade here would be guessing, so the plan is to wait.', author: 'rules' });
-
-    rows.sort((a, b) => Math.abs(b.sig.score) - Math.abs(a.sig.score));
-    pick.board = rows.map(r => ({ sym: r.sym, whale: r.flow?.side ?? 0, surge: r.surge, score: r.sig.score, move5: r.sig.move5, S: r.S, pattern: r.patterns[0] ? { name: r.patterns[0].name, side: r.patterns[0].side, state: r.patterns[0].state } : null }));
-    pick.ideas = rows.slice(0, IDEAS).map(r => {
-      const call = r.sig.score >= 0, { odds: o, ...c } = modelContract(r.S, r.sig.vol, call, sess.date, left);
-      return { sym: r.sym, call, strike: c.strike, expiry: c.expiry, ask: c.ask, hit: o.hit, earn: r.earn && r.earn <= c.expiry ? r.earn : null, pattern: pick.board.find(b => b.sym === r.sym).pattern, past: similarDays(history[r.sym], r.sig.score) };
-    });
+    } else {
+      // A suggestion: shown with its contract, but kept apart from `ask`, which only a buy signal has.
+      const q = quotes[top.occ];
+      pick.idea = { strike: top.c.strike, expiry: top.c.expiry, ask: q?.ask ?? top.c.ask, real: !!q };
+      const missing = CHECKS.filter(([k]) => top.check.ok[k] !== true).map(([, , text]) => text.toLowerCase());
+      Object.assign(pick, { author: 'rules', thesis: `Nothing passes all ${CHECKS.length} checks, so there is no buy signal. ${top.sym} comes closest with ${top.check.passed}. It still needs: ${missing.join('; ')}.` });
+    }
+    pick.board = rows.map(r => ({ sym: r.sym, side: r.side, score: r.sig.score, ok: r.check.ok, passed: r.check.passed, strike: r.c.strike, expiry: r.c.expiry, ask: quotes[r.occ]?.ask ?? r.c.ask, whale: r.flow?.strong ? r.flow.side : 0, S: r.S, pattern: r.patterns[0] ? { name: r.patterns[0].name, state: r.patterns[0].state } : null }));
     const near = swingExpiry(sess.date), far = monthlyExpiry(sess.date);
-    pick.swings = rows.flatMap(r => r.patterns.filter(p => WEIGHT[p.id] >= 3 && p.side * (p.target - r.S) > 0)
-      .slice(0, 1).map(p => ({ p, long: exceptional(r, p, far) })).map(({ p, long }) => ({ long, sym: r.sym, spot: r.S, name: p.name, key: p.id + p.side, state: p.state, level: p.level, target: p.target, earn: r.earn, ...bigSwing(r.S, r.sig.vol, p, sess.date, long ? far : near) })))
-      .sort((a, b) => b.long - a.long || Math.abs(b.move) - Math.abs(a.move)).slice(0, 4);
+    pick.swings = rows.flatMap(r => {
+      const p = r.check.lead ?? r.patterns.find(x => x.side === r.side && WEIGHT[x.id] >= 3);
+      return p && r.side * (p.target - r.S) > 0 ? [{ r, p }] : [];
+    }).slice(0, 4).map(({ r, p }) => {
+      const buy = r.check.all && (r.fund || r.earn > near), long = r.check.all && exceptional(r, p, far);
+      return { buy, long, passed: r.check.passed, state: p.state, sym: r.sym, name: p.name, target: p.target, ...bigSwing(r.S, r.sig.vol, p, sess.date, long ? far : near) };
+    });
 
     const round = x => Math.round(x * 100) / 100;
     for (const r of rows) await this.db.put('chart:' + r.sym, {
-      ...r, flow: null, name: NAMES[r.sym], fund: FUNDS.has(r.sym),
+      ...r, flow: null, name: NAMES[r.sym],
       bars: history[r.sym].slice(-310).map(b => [b.date, round(b.open), round(b.high), round(b.low), round(b.close)]),
     });
     await this.db.put('lab', lab);
@@ -207,23 +215,47 @@ export class Desk extends DurableObject {
     return pick;
   }
 
-  /** Model contract, repriced from a real quote when a data key is set and the price is current. */
-  async contract(sym, S, vol, call, date, left, current) {
-    const c = modelContract(S, vol, call, date, left), q = current && await this.real(occ(sym, c.expiry, call, c.strike)), iv = q && solveIv((q.bid + q.ask) / 2, S, c.strike, c.days, call);
-    return iv ? { ...c, ...q, iv, real: true, odds: odds({ S, K: c.strike, days: c.days, iv, call, ...q, sessionLeft: left }) } : { ...c, real: false };
-  }
-
-  /** Alpaca's free indicative feed; needs ALPACA_KEY and ALPACA_SECRET. */
-  async real(symbol) {
-    if (!this.env.ALPACA_KEY || !this.env.ALPACA_SECRET) return null;
+  /** Current quotes from Alpaca's free indicative feed, by exchange symbol; needs ALPACA_KEY and ALPACA_SECRET. */
+  async quotes(symbols) {
+    if (!this.connected() || !symbols.length) return {};
     try {
-      const r = await fetch(`https://data.alpaca.markets/v1beta1/options/quotes/latest?feed=indicative&symbols=${symbol}`, {
+      const r = await fetch(`https://data.alpaca.markets/v1beta1/options/quotes/latest?feed=indicative&symbols=${symbols.join(',')}`, {
         headers: { 'apca-api-key-id': this.env.ALPACA_KEY, 'apca-api-secret-key': this.env.ALPACA_SECRET }, signal: AbortSignal.timeout(8000),
       });
-      const q = r.ok && (await r.json()).quotes?.[symbol];
-      if (!q) console.warn('option quote', symbol, r.status);
-      return q && q.bp > 0 && q.ap >= q.bp ? { bid: q.bp, ask: q.ap } : null;
-    } catch (e) { console.warn('option quote', e.message); return null; }
+      if (!r.ok) throw new Error(`Alpaca returned ${r.status}`);
+      const { quotes = {} } = await r.json();
+      return Object.fromEntries(Object.entries(quotes).filter(([, q]) => q.bp > 0 && q.ap >= q.bp).map(([k, q]) => [k, { bid: q.bp, ask: q.ap }]));
+    } catch (e) { console.warn('option quotes', e.message); return {}; }
+  }
+
+  /** Records every name after the open, then fills in what happened at the 1st, 5th and 10th close. */
+  async recordFlags(sess, now) {
+    if (!this.connected() || !sess.today || sess.phase !== 'open') return;
+    const key = 'obs:' + sess.date, start = sess.min >= OPEN + 15 && sess.min < OPEN + 60 && !await this.db.get(key), end = sess.min >= sess.close - 10;
+    if (!start && !end) return;
+    const due = !end ? [] : [...await this.db.list({ prefix: 'obs:', reverse: true, limit: 12 })].map(([k, day]) => ({ k, day, h: tradingDaysBetween(day.date, sess.date) + 1 }))
+      .filter(x => HORIZONS.includes(x.h) && !x.day.done?.includes(x.h));
+    if (!start && !due.length) return;
+    const spot = {};
+    await Promise.all(UNIVERSE.map(async sym => { try { spot[sym] = (await market(sym)).S; } catch { /* left out today */ } }));
+    if (start) {
+      const flows = await this.db.list({ prefix: 'flow:' }), expiry = swingExpiry(sess.date), names = {};
+      for (const [sym, S] of Object.entries(spot)) {
+        const f = flows.get('flow:' + sym), step = S >= 100 ? 5 : 1, strike = Math.round(S / step) * step;
+        if (f && now - f.at < 864e5) names[sym] = { side: f.side, strong: f.strong, S, call: { id: occ(sym, expiry, true, strike) }, put: { id: occ(sym, expiry, false, strike) } };
+      }
+      const q = await this.quotes(Object.values(names).flatMap(n => [n.call.id, n.put.id]));
+      for (const n of Object.values(names)) for (const leg of ['call', 'put']) n[leg] = q[n[leg].id] ? { id: n[leg].id, ask: q[n[leg].id].ask } : null;
+      if (Object.keys(names).length) await this.db.put(key, { date: sess.date, names, done: [] });
+    }
+    if (!due.length) return;
+    const q = await this.quotes([...new Set(due.flatMap(x => Object.values(x.day.names).flatMap(n => [n.call?.id, n.put?.id])).filter(Boolean))]);
+    for (const { k, day, h } of due) {
+      for (const [sym, n] of Object.entries(day.names)) if (spot[sym]) (n.out ??= {})[h] = { S: spot[sym], call: q[n.call?.id]?.bid ?? null, put: q[n.put?.id]?.bid ?? null };
+      day.done = [...(day.done ?? []), h];
+      await this.db.put(k, day);
+    }
+    await this.db.put('flagstats', flagStats([...(await this.db.list({ prefix: 'obs:', reverse: true, limit: 250 })).values()]));
   }
 
   async ask(messages, max_tokens, temperature = 0.4) {
@@ -235,7 +267,7 @@ export class Desk extends DurableObject {
   async write(p) {
     const extra = p.evidence.filter(e => !p.pattern || !e.title.startsWith(p.pattern)).sort((a, b) => !!b.whale - !!a.whale);
     const good = extra.filter(e => e.ok), bad = extra.filter(e => !e.ok), dir = p.call ? 'rise' : 'fall';
-    const why = `${p.sym} shows a ${p.pattern ?? 'strong trend'}${p.mode === 'trigger' ? ` that is almost complete. The trade starts only if ${p.sym} trades ${p.call ? 'above' : 'below'} ${usd(p.trigger)}.` : `, and that points ${p.call ? 'up' : 'down'}.`}`;
+    const why = `${p.sym} shows a ${p.pattern ?? 'strong trend'}, and that points ${p.call ? 'up' : 'down'}.`;
     const support = good[0] ? `Also in favour: ${good.slice(0, 2).map(e => e.title).join('; ')}.` : '';
     const risk = `${bad[0] ? `Main warning: ${bad[0].title}. ` : ''}If the shares do not ${dir} quickly, the option loses value.`;
     const fallback = { thesis: [why, support, risk].filter(Boolean).join(' '), author: 'rules' };
@@ -247,7 +279,7 @@ export class Desk extends DurableObject {
         { role: 'user', content: facts },
       ], 200);
       const nums = s => (s.match(/\d+(\.\d+)?/g) ?? []).map(Number), known = new Set(nums(facts));
-      const ok = text.length > 60 && text.length < 700 && nums(text).every(n => known.has(n)) && (p.mode !== 'trigger' || nums(text).includes(+p.trigger.toFixed(2)));
+      const ok = text.length > 60 && text.length < 700 && nums(text).every(n => known.has(n));
       return ok ? { thesis: text, author: 'ai' } : fallback;
     } catch (e) { console.warn('ai', e.message); return fallback; }
   }
@@ -264,9 +296,11 @@ export class Desk extends DurableObject {
     const rule = lab.rules.find(r => r.id === lab.live), base = STUDY.patterns.find(t => t.id + t.side === p.patternId);
     const facts = {
       session: p.date, status: p.status,
-      trade: p.mode === 'none' ? 'No trade: no good setup' : { ticker: p.sym, type: p.call ? 'call' : 'put', strike: p.strike, expiry: p.expiry, estimated_price: p.ask, start_condition: p.trigger ? `only if ${p.sym} trades ${p.call ? 'above' : 'below'} ${usd(p.trigger)}` : 'after the open', take_profit: '+30%', stop: '-30%', time_exit: 'the close', chance_of_30_percent: pct(p.odds.hit, 0), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}. ${e.text}`), next_earnings: p.earn ?? 'none known', headlines: p.news.map(n => n.title) },
+      trade: p.mode === 'none' ? { none: p.thesis, suggestion_only: `${p.sym} $${p.idea.strike} ${p.call ? 'call' : 'put'}, not a buy signal`, checks: CHECKS.map(([k, , t]) => `${t}: ${p.check.ok[k] === null ? 'unknown' : p.check.ok[k] ? 'yes' : 'no'}`), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}`) } : { ticker: p.sym, type: p.call ? 'call' : 'put', strike: p.strike, expiry: p.expiry, price: p.entry ?? p.ask, start: 'after the open', take_profit: '+30%', stop: '-30%', time_exit: 'the close', chance_of_30_percent: pct(p.odds.hit, 0), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}. ${e.text}`), next_earnings: p.earn ?? 'none known', headlines: p.news.map(n => n.title) },
       pattern_history: base ? `${base.name}: right ${pct(base.right, 0)} of ${base.n} times over five sessions, against ${pct(base.side > 0 ? STUDY.up : 1 - STUDY.up, 0)} on any day` : 'not measured',
-      backtest: `${rule.name} averaged ${pct(rule.fresh.avg)} per trade over ${rule.fresh.n} recent trades. It lost money.`,
+      policy: `A buy signal needs all ${CHECKS.length} checks to pass; anything else is only a suggestion. A buy signal is still not a sure thing. Whale flags are unproven; the site is logging them to find out.`,
+      hundred: `The latest ${HUNDRED.last.n} past trades that passed every check history allows (heavy share volume stood in for whale flags) averaged ${pct(HUNDRED.last.avg)}; ${pct(HUNDRED.last.win, 0)} gained.`,
+      backtest: `The chart half of the checklist averaged ${pct(rule.fresh.avg)} per trade over ${rule.fresh.n} recent trades. It lost money. The whale half cannot be backtested.`,
       big_study: `${STUDY.tested} pattern and contract setups were tested on ${STUDY.stocks} stocks. The one chosen for the final exam lost ${pct(-STUDY.exam.avg, 0)} per trade. No setup earned a place on the site.`,
       other_charts: p.board.map(b => `${b.sym} ${usd(b.S)} score ${b.score}${b.pattern ? ` ${b.pattern.name} (${b.pattern.state})` : ''}`),
     };
@@ -307,15 +341,14 @@ export class Desk extends DurableObject {
   /** Share price is real. The option quote is real if the trade was entered on one, otherwise modelled. */
   async quote(p, sess, real) {
     const { S, at } = await market(p.sym), left = Math.max(0, (sess.close - sess.min) / (sess.close - OPEN));
-    const days = life(p.date, p.expiry) - INTRADAY * (1 - left), q = real && await this.real(occ(p.sym, p.expiry, p.call, p.strike));
+    const days = life(p.date, p.expiry) - INTRADAY * (1 - left), id = occ(p.sym, p.expiry, p.call, p.strike), q = real && (await this.quotes([id]))[id];
     return { S, at, left, days, real: !!q, ...(q || modelQuote(S, p.strike, days, p.iv, p.call)) };
   }
 
   async enter(p, sess, now) {
     if (sess.min > sess.close - 60) { Object.assign(p, { status: 'missed', closed: now }); return this.db.put('pick', p); }
     const { S, at, left, days, bid, ask, real } = await this.quote(p, sess, true);
-    if (at < sess.openAt) return; // no trade yet today
-    if (p.mode === 'trigger' && (p.call ? S < p.trigger : S > p.trigger)) { Object.assign(p, { spot: S, quoteAt: at }); return this.db.put('pick', p); }
+    if (at < sess.openAt || !real) return; // wait for today's market and a real price
     const iv = (real && solveIv((bid + ask) / 2, S, p.strike, days, p.call)) || p.iv;
     p.odds = odds({ S, K: p.strike, days, iv, call: p.call, bid, ask, sessionLeft: left });
     Object.assign(p, { status: 'open', iv, bid, ask, real, spot: S, quoteAt: at, entry: ask, entered: now });

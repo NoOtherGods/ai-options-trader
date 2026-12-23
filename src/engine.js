@@ -175,17 +175,3 @@ export function simulate(bars, realised, call, kind = false) {
   }
   return done(last);
 }
-
-/**
- * How one ticker's trade did on every day of the past year with a similar trend score:
- * same side, at least 60% as strong. All matches count, winners and losers alike.
- */
-export function similarDays(bars, now, days = 250) {
-  const rows = [];
-  for (let i = Math.max(90, bars.length - days); i < bars.length; i++) {
-    const s = score(bars.slice(i - 90, i));
-    if (s.score * now > 0 && Math.abs(s.score) >= Math.abs(now) * 0.6) rows.push(simulate([bars[i]], s.vol, now > 0));
-  }
-  const n = rows.length;
-  return { n, win: n ? rows.filter(p => p > 0).length / n : 0, avg: n ? rows.reduce((a, b) => a + b, 0) / n : 0 };
-}

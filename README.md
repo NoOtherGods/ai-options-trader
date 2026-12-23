@@ -1,10 +1,12 @@
 # First Bell
 
-One call or put per US market day, justified by chart patterns, with its odds and a public record of every result.
+Recommends a call or put only when a name passes all six checks, and keeps a public record of every result.
 Live at https://firstbelltrades.pages.dev, a Cloudflare Pages address that forwards to the `first-bell` Worker (`pages/worker.js`): a cron every 5 minutes drives one Durable Object.
 
 - `src/patterns.js`: chart patterns (cup and handle, head and shoulders, double tops and bottoms, flags, triangles, breakouts, crosses, candles) and support/resistance
-- `src/lab.js`: compares five rules; picks the live one on older dates and grades it on newer ones
+- `src/checklist.js`: the six checks. Unknown data counts as not passing
+- `src/flaglog.js`: compares flagged names with unflagged ones after 1, 5 and 10 closes
+- `src/lab.js`: backtests five chart rules; "agree" is the chart half of the checklist
 - `src/engine.js`: trend score, option pricing, odds, contracts, trade simulation
 - `src/flow.js`: unusual options activity ("whale flags")
 - `src/worker.js`: data, daily pick, paper entry and exit, AI wording and chat, alerts, API
@@ -13,10 +15,11 @@ Live at https://firstbelltrades.pages.dev, a Cloudflare Pages address that forwa
 
 `npm test` runs the tests; `npm run deploy` publishes.
 
-## Optional: real option quotes and whale flags
+## Required for any recommendation: the data key
 
 Add two Worker secrets, `ALPACA_KEY` and `ALPACA_SECRET`, from a free Alpaca paper-trading account.
-Without them option prices are modelled from real share prices, and only share-volume surges are shown.
+Without them the whale and price checks are unknown, so the site never recommends a trade.
+The Alpaca code has only been tested against fake responses.
 
 ## The study
 
