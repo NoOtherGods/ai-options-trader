@@ -103,13 +103,14 @@ test('whales: strong flags need near-dated, out-of-the-money money', () => {
   assert.equal(find([c()], true).side, 0);
 });
 
-test('checklist: all six must pass, and unknown is not a pass', () => {
+test('checklist: the four chart checks are required, big money is a bonus', () => {
   const p = { id: 'cup', side: 1, state: 'confirmed' }, c = { expiry: '2026-12-31', quote: { bid: 1.95, ask: 2 } };
   const r = { sig: { score: 60 }, patterns: [p], flow: { side: 1, strong: true }, earn: '2027-02-04', fund: false };
   assert.ok(checklist(r, 1, c).all);
-  for (const bad of [{ sig: { score: 30 } }, { patterns: [p, { side: -1 }] }, { patterns: [{ ...p, state: 'forming' }] }, { flow: { side: 1, strong: false } }, { flow: null }, { earn: '2026-12-30' }, { earn: null }]) assert.equal(checklist({ ...r, ...bad }, 1, c).all, false);
-  assert.equal(checklist(r, 1, { ...c, quote: null }).ok.price, null);
-  assert.equal(checklist(r, 1, { ...c, quote: { bid: 1.8, ask: 2 } }).ok.price, false);
+  for (const bad of [{ sig: { score: 30 } }, { patterns: [p, { side: -1 }] }, { patterns: [{ ...p, state: 'forming' }] }, { earn: '2026-12-30' }, { earn: null }]) assert.equal(checklist({ ...r, ...bad }, 1, c).all, false);
+  const big = x => { const c2 = checklist({ ...r, flow: null, ...x }, 1, { ...c, quote: null }); return [c2.all, c2.ok.big]; };
+  assert.deepEqual([big({}), big({ surge: 2, sig: { score: 60, move1: 0.01 } }), big({ surge: 2, sig: { score: 60, move1: -0.01 } })], [[true, false], [true, true], [true, false]]);
+  assert.equal(checklist(r, 1, { ...c, quote: { bid: 1.8, ask: 2 } }).all, false);
 });
 
 test('flag log: compares flagged names with unflagged ones from the same day', () => {

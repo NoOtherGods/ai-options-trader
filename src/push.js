@@ -29,7 +29,7 @@ self.addEventListener('push', e => e.waitUntil((async () => {
   let title = 'First Bell', body = 'Today\\'s trade is ready.';
   try {
     const p = (await (await fetch('/api/state')).json()).pick, side = p.call ? 'call' : 'put';
-    if (p.mode === 'go') { title = p.sym + ' $' + p.strike + ' ' + side; title = 'Buy signal: ' + title; body = 'Passed all 6 checks. Near $' + p.ask.toFixed(2) + '. Unproven, so paper trade it. Tap for the plan.'; }
+    if (p.mode === 'go') { title = p.sym + ' $' + p.strike + ' ' + side; title = 'Buy signal: ' + title; body = 'Passed all 4 chart checks. Near $' + p.ask.toFixed(2) + '. Unproven, so paper trade it. Tap for the plan.'; }
     if (p.swings.some(s => s.long)) body += ' Plus a rare long-term setup.';
   } catch {}
   await self.registration.showNotification(title, { body, icon: '/icon.png', tag: 'trade' });

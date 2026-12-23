@@ -60,7 +60,7 @@ async function opened() {
   tail = [101];
   const d = desk();
   await flows(d);
-  assert.equal((await d.db.get('pick')).mode, 'none');
+  assert.equal((await d.db.get('pick')).mode, 'go');
   assert.equal((await at(d, '2026-12-23T13:00:00')).status, 'planned');
   assert.equal((await at(d, '2026-12-23T14:32:00')).status, 'planned');
   const p = await at(d, '2026-12-23T14:35:00');
@@ -68,7 +68,7 @@ async function opened() {
   assert.equal(p.entry, p.ask);
   assert.ok(p.swings.every(s => s.expiry === (s.long ? '2027-02-19' : '2027-01-08')));
   assert.ok(p.swings.length === 4 && p.swings.every(s => s.buy));
-  assert.deepEqual([p.mode, p.call, p.pattern, p.check.passed], ['go', true, 'Cup and handle', 6]);
+  assert.deepEqual([p.mode, p.call, p.pattern, p.check.passed], ['go', true, 'Cup and handle', 4]);
   return d;
 }
 
@@ -104,12 +104,22 @@ test('a trade left open by an outage is settled before it is replaced', async ()
   assert.equal((await d.state()).log.length, 1);
 });
 
-test('no trade without the data key, and no alert or log entry', async () => {
+test('without the data key it trades on modelled prices', async () => {
   tail = [101];
   const d = desk();
   d.env = {};
+  assert.equal((await at(d, '2026-12-23T13:00:00')).status, 'planned');
+  const p = await at(d, '2026-12-23T14:45:00');
+  assert.deepEqual([p.status, p.real, p.entry > 0], ['open', false, true]);
+  assert.equal((await at(d, '2026-12-23T15:00:00', 0.06)).reason, 'target');
+});
+
+test('no buy signal while the pattern is still forming, and no log entry', async () => {
+  tail = [99];
+  const d = desk();
+  d.env = {};
   const p = await at(d, '2026-12-23T13:00:00');
-  assert.deepEqual([p.mode, p.status, p.check.ok.whale, p.check.ok.price, p.ask], ['none', 'none', null, null, undefined]);
+  assert.deepEqual([p.mode, p.status, p.check.ok.pattern, p.ask], ['none', 'none', false, undefined]);
   assert.ok(p.idea.ask > 0 && p.swings.every(s => !s.buy && !s.long));
   assert.equal((await at(d, '2026-12-23T15:00:00')).status, 'none');
   await at(d, '2026-12-23T21:15:00');

@@ -5,7 +5,7 @@ import { session, et, OPEN, tradingDaysBetween } from './calendar.js';
 import { score, modelContract, modelQuote, bigSwing, swingExpiry, monthlyExpiry, solveIv, occ, odds, life, TARGET, INTRADAY } from './engine.js';
 import { detect, levels, WEIGHT } from './patterns.js';
 import { runLab, RULES } from './lab.js';
-import { checklist, CHECKS } from './checklist.js';
+import { checklist, CHECKS, NEED } from './checklist.js';
 import { flagStats, HORIZONS } from './flaglog.js';
 import { push, newKeys, validEndpoint, SERVICE_WORKER, MANIFEST } from './push.js';
 import { HUNDRED } from './hundred.js';
@@ -16,7 +16,7 @@ import { NAMES, FUNDS, EARNINGS } from './names.js';
 const UNIVERSE = Object.keys(NAMES);
 const MIN_NAMES = 10;     // fewer than this means the price feed is failing
 const RESCAN = 30 * 6e4; // look again this often while no trade qualifies
-const VERSION = 12;       // bump to rebuild an early look after changing how picks are made
+const VERSION = 13;       // bump to rebuild an early look after changing how picks are made
 const LOCK = 8 * 60;     // 8:00 ET: the morning plan is fixed and alerts go out
 const ENTER = OPEN + 5;  // 9:35 ET: enter once the opening rush settles
 const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
@@ -98,7 +98,7 @@ export class Desk extends DurableObject {
       pick = await this.db.get('pick');
     }
     const log = [...(await this.db.list({ prefix: 'log:', reverse: true, limit: 60 })).values()];
-    return { now: Date.now(), session: sess, pick: pick?.version === VERSION || pick?.status === 'open' ? pick : null, lab: await this.db.get('lab') ?? null, flags: await this.db.get('flagstats') ?? null, checks: CHECKS, connected: this.connected(), log };
+    return { now: Date.now(), session: sess, pick: pick?.version === VERSION || pick?.status === 'open' ? pick : null, lab: await this.db.get('lab') ?? null, flags: await this.db.get('flagstats') ?? null, checks: CHECKS, need: NEED, connected: this.connected(), log };
   }
 
   async chart(sym) {
@@ -178,7 +178,7 @@ export class Desk extends DurableObject {
     const quotes = await this.quotes(rows.map(r => r.occ));
     for (const r of rows) r.check = checklist(r, r.side, { ...r.c, quote: quotes[r.occ] ?? null });
     const strength = r => Math.abs(RULES.agree.f(r.sig, r.patterns)) + Math.abs(r.sig.score) / 100;
-    rows.sort((a, b) => b.check.passed - a.check.passed || strength(b) - strength(a));
+    rows.sort((a, b) => b.check.all - a.check.all || b.check.passed - a.check.passed || b.check.ok.big - a.check.ok.big || strength(b) - strength(a));
 
     const top = rows[0], call = top.side > 0, go = top.check.all, lock = sess.today && sess.min >= LOCK;
     const lead = top.check.lead ?? top.patterns.find(p => p.side === top.side) ?? null;
@@ -188,15 +188,17 @@ export class Desk extends DurableObject {
       pattern: lead?.name ?? null, patternId: lead ? lead.id + lead.side : null, check: { ok: top.check.ok, passed: top.check.passed },
     };
     if (go) {
-      const q = quotes[top.occ], iv = solveIv((q.bid + q.ask) / 2, top.S, top.c.strike, top.c.days, call) ?? top.c.iv;
-      Object.assign(pick, top.c, q, { iv, real: true, odds: odds({ S: top.S, K: top.c.strike, days: top.c.days, iv, call, ...q, sessionLeft: left }) });
+      const real = quotes[top.occ], q = real ?? { bid: top.c.bid, ask: top.c.ask };
+      const iv = (real && solveIv((q.bid + q.ask) / 2, top.S, top.c.strike, top.c.days, call)) || top.c.iv;
+      Object.assign(pick, top.c, q, { iv, real: !!real, odds: odds({ S: top.S, K: top.c.strike, days: top.c.days, iv, call, ...q, sessionLeft: left }) });
       Object.assign(pick, await this.write(pick));
     } else {
       // A suggestion: shown with its contract, but kept apart from `ask`, which only a buy signal has.
       const q = quotes[top.occ];
       pick.idea = { strike: top.c.strike, expiry: top.c.expiry, ask: q?.ask ?? top.c.ask, real: !!q };
-      const missing = CHECKS.filter(([k]) => top.check.ok[k] !== true).map(([, , text]) => text.toLowerCase());
-      Object.assign(pick, { author: 'rules', thesis: `Nothing passes all ${CHECKS.length} checks, so there is no buy signal. ${top.sym} comes closest with ${top.check.passed}. It still needs: ${missing.join('; ')}.` });
+      const missing = CHECKS.slice(0, NEED).filter(([k]) => top.check.ok[k] !== true).map(([, , text]) => text.toLowerCase());
+      if (top.check.wide) missing.push('a smaller gap between the bid and the ask');
+      Object.assign(pick, { author: 'rules', thesis: `Nothing passes all ${NEED} chart checks, so there is no buy signal. ${top.sym} comes closest with ${top.check.passed}. It still needs: ${missing.join('; ')}.` });
     }
     pick.board = rows.map(r => ({ sym: r.sym, side: r.side, score: r.sig.score, ok: r.check.ok, passed: r.check.passed, strike: r.c.strike, expiry: r.c.expiry, ask: quotes[r.occ]?.ask ?? r.c.ask, whale: r.flow?.strong ? r.flow.side : 0, S: r.S, pattern: r.patterns[0] ? { name: r.patterns[0].name, state: r.patterns[0].state } : null }));
     const near = swingExpiry(sess.date), far = monthlyExpiry(sess.date);
@@ -301,8 +303,8 @@ export class Desk extends DurableObject {
       session: p.date, status: p.status,
       trade: p.mode === 'none' ? { none: p.thesis, suggestion_only: `${p.sym} $${p.idea.strike} ${p.call ? 'call' : 'put'}, not a buy signal`, checks: CHECKS.map(([k, , t]) => `${t}: ${p.check.ok[k] === null ? 'unknown' : p.check.ok[k] ? 'yes' : 'no'}`), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}`) } : { ticker: p.sym, type: p.call ? 'call' : 'put', strike: p.strike, expiry: p.expiry, price: p.entry ?? p.ask, start: 'after the open', take_profit: '+50%', stop: 'none, so the whole amount can be lost', time_exit: 'the close', chance_of_50_percent: pct(p.odds.hit, 0), case: p.evidence.map(e => `${e.ok ? 'FOR' : 'AGAINST'}: ${e.title}. ${e.text}`), next_earnings: p.earn ?? 'none known', headlines: p.news.map(n => n.title) },
       pattern_history: base ? `${base.name}: right ${pct(base.right, 0)} of ${base.n} times over five sessions, against ${pct(base.side > 0 ? STUDY.up : 1 - STUDY.up, 0)} on any day` : 'not measured',
-      policy: `A buy signal needs all ${CHECKS.length} checks to pass; anything else is only a suggestion. A buy signal is still not a sure thing. Whale flags are unproven; the site is logging them to find out.`,
-      hundred: `The latest ${HUNDRED.last.n} past trades that passed every check history allows (heavy share volume stood in for whale flags) averaged ${pct(HUNDRED.last.avg)}; ${pct(HUNDRED.last.win, 0)} gained.`,
+      policy: `A buy signal needs all ${NEED} chart checks to pass; heavy volume or a whale flag is a bonus. Anything else is only a suggestion. A buy signal is still not a sure thing. Whale flags are unproven; the site is logging them to find out.`,
+      hundred: `The latest ${HUNDRED.last.n} past trades that passed the chart checks and had the volume bonus averaged ${pct(HUNDRED.last.avg)}; ${pct(HUNDRED.last.win, 0)} gained.`,
       backtest: `The chart half of the checklist averaged ${pct(rule.fresh.avg)} per trade over ${rule.fresh.n} recent trades. It lost money. The whale half cannot be backtested.`,
       big_study: `${STUDY.tested} pattern and contract setups were tested on ${STUDY.stocks} stocks. The one chosen for the final exam lost ${pct(-STUDY.exam.avg, 0)} per trade. No setup earned a place on the site.`,
       other_charts: p.board.map(b => `${b.sym} ${usd(b.S)} score ${b.score}${b.pattern ? ` ${b.pattern.name} (${b.pattern.state})` : ''}`),
@@ -351,7 +353,7 @@ export class Desk extends DurableObject {
   async enter(p, sess, now) {
     if (sess.min > sess.close - 60) { Object.assign(p, { status: 'missed', closed: now }); return this.db.put('pick', p); }
     const { S, at, left, days, bid, ask, real } = await this.quote(p, sess, true);
-    if (at < sess.openAt || !real) return; // wait for today's market and a real price
+    if (at < sess.openAt || (this.connected() && !real)) return; // wait for today's market, and a real price if we have a feed
     const iv = (real && solveIv((bid + ask) / 2, S, p.strike, days, p.call)) || p.iv;
     p.odds = odds({ S, K: p.strike, days, iv, call: p.call, bid, ask, sessionLeft: left });
     Object.assign(p, { status: 'open', iv, bid, ask, real, spot: S, quoteAt: at, entry: ask, entered: now });
