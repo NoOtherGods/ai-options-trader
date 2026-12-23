@@ -6,26 +6,36 @@ import { registerHooks } from 'node:module';
 registerHooks({
   resolve(spec, ctx, next) {
     if (spec === 'cloudflare:workers') return { url: 'data:text/javascript,export class DurableObject{}', shortCircuit: true };
-    if (spec.endsWith('.html')) return { url: 'data:text/javascript,export default ""', shortCircuit: true };
+    if (/\.(html|bin)$/.test(spec)) return { url: 'data:text/javascript,export default ""', shortCircuit: true };
     return next(spec, ctx);
   },
 });
 const { Desk } = await import('../src/worker.js');
 
 const DAY = 864e5, utc = s => Date.parse(s + 'Z');
-let now, move;
+let now, move, tail;
 Date.now = () => now;
 console.error = () => {};
 
-globalThis.fetch = async () => {
-  const t = [], q = { open: [], high: [], low: [], close: [] };
-  let c = 100;
-  for (let i = 200; i >= 1; i--) {
-    t.push((utc('2026-12-23T14:30:00') - i * DAY) / 1000);
-    const o = c; c *= 1 + 0.004 + 0.012 * Math.sin(i * 2.1);
-    q.open.push(o); q.close.push(c); q.high.push(Math.max(o, c) * 1.003); q.low.push(Math.min(o, c) * 0.997);
+// A quiet stretch, a climb, then a cup and handle that `tail` leaves forming or confirmed.
+function closes() {
+  const v = [];
+  for (let i = 0; i < 210; i++) v.push(70 + Math.sin(i * 2.1) * 0.4);
+  for (let i = 0; i < 60; i++) v.push(70 + i * 0.5);
+  for (let i = 0; i <= 60; i++) v.push(100 - 20 * Math.sin(Math.PI * i / 60));
+  return [...v, 98.5, 97, 96, 95.5, 96, 97, 98, ...tail];
+}
+const near = new Date(utc('2026-12-31T12:00:00')).toISOString().slice(0, 10), asked = [];
+globalThis.fetch = async (u, o) => {
+  if (String(u).includes('alpaca.markets')) {
+    asked.push(o.headers['apca-api-key-id']);
+    if (u.includes('/snapshots/')) return Response.json({ snapshots: { X: { dailyBar: { t: '2026-12-22T05:00:00Z', v: 9000, vw: 4, c: 4 } }, OLD: { dailyBar: { t: '2026-12-18T05:00:00Z', v: 9000, vw: 4 } } }, next_page_token: null });
+    if (u.includes('/contracts')) return Response.json({ option_contracts: ['X', 'OLD'].map(symbol => ({ symbol, type: 'call', strike_price: '100', expiration_date: near, open_interest: '300' })), next_page_token: null });
+    return Response.json({ quotes: Object.fromEntries([[new URL(u).searchParams.get('symbols'), { bp: 1.9, ap: 2 }]]) });
   }
-  return Response.json({ chart: { result: [{ meta: { regularMarketPrice: c * (1 + move), regularMarketTime: now / 1000 }, timestamp: t, indicators: { quote: [q] } }] } });
+  const v = closes(), q = { open: v, close: v, high: v.map(c => c * 1.002), low: v.map(c => c * 0.998) };
+  const timestamp = v.map((_, i) => (utc('2026-12-22T14:30:00') - (v.length - 1 - i) * DAY) / 1000);
+  return Response.json({ chart: { result: [{ meta: { regularMarketPrice: v.at(-1) * (1 + move), regularMarketTime: now / 1000 }, timestamp, indicators: { quote: [q] } }] } });
 };
 
 function desk() {
@@ -40,6 +50,7 @@ function desk() {
 const at = async (d, time, m = 0) => { now = utc(time); move = m; await d.tick(); return (await d.db.get('pick')); };
 
 async function opened() {
+  tail = [101];
   const d = desk();
   assert.equal((await at(d, '2026-12-23T02:00:00')).status, 'preview');
   assert.equal((await at(d, '2026-12-23T13:00:00')).status, 'planned');
@@ -47,7 +58,7 @@ async function opened() {
   const p = await at(d, '2026-12-23T14:35:00');
   assert.equal(p.status, 'open');
   assert.equal(p.entry, p.ask);
-  assert.equal(p.ideas.length, 10);
+  assert.deepEqual([p.mode, p.call, p.pattern, p.ideas.length], ['go', true, 'Cup and handle', 10]);
   return d;
 }
 
@@ -79,4 +90,37 @@ test('a trade left open by an outage is settled before it is replaced', async ()
   const d = await opened();
   await at(d, '2026-12-23T23:00:00');
   assert.equal((await d.state()).log.length, 1);
+});
+
+test('trigger: nothing is bought until price crosses the level', async () => {
+  tail = [];
+  const d = desk(), p = await at(d, '2026-12-23T13:00:00');
+  assert.deepEqual([p.mode, p.status, p.pattern], ['trigger', 'planned', 'Cup and handle']);
+  assert.equal((await at(d, '2026-12-23T14:40:00', 0.01)).status, 'planned');
+  const o = await at(d, '2026-12-23T15:00:00', 0.03);
+  assert.equal(o.status, 'open');
+  assert.ok(o.spot > o.trigger);
+});
+
+test('trigger: a signal that never comes is not logged as a trade', async () => {
+  tail = [];
+  const d = desk();
+  await at(d, '2026-12-23T13:00:00');
+  assert.equal((await at(d, '2026-12-23T20:05:00')).status, 'missed');
+  assert.equal((await d.state()).log.length, 0);
+});
+
+test('whales and real quotes: used when a data key is set', async () => {
+  tail = [101];
+  const d = desk();
+  d.env = { ALPACA_KEY: 'k', ALPACA_SECRET: 's' };
+  await at(d, '2026-12-23T02:00:00');
+  for (const m of ['05', '10', '15', '20']) await at(d, `2026-12-23T11:${m}:00`);
+  const f = (await d.chart('SPY')).flow;
+  assert.deepEqual([f.seen, f.side, f.top[0].volume, f.top[0].oi], [1, 0, 9000, 300]); // $3.6M is below the fund bar
+  const p = await at(d, '2026-12-23T13:00:00');
+  assert.ok(p.evidence.some(e => e.whale && e.ok));
+  assert.deepEqual([p.real, p.ask], [true, 2]);
+  assert.equal((await at(d, '2026-12-23T14:40:00')).entry, 2);
+  assert.ok(asked.every(k => k === 'k'));
 });

@@ -62,7 +62,7 @@ function rng(seed) { // mulberry32, so the same quote always gives the same odds
  * Odds for one session: buy at the ask, sell at the bid. The share price follows a
  * driftless walk at the option's assumed volatility, i.e. the signal gets no credit.
  */
-export function odds({ S, K, days, iv, call, bid, ask, sessionLeft = 1, paths = 1500, stop = STOP }) {
+export function odds({ S, K, days, iv, call, bid, ask, sessionLeft = 1, paths = 2500, stop = STOP }) {
   const steps = 78, dt = INTRADAY * sessionLeft / steps, sd = iv * Math.sqrt(dt / 252);
   const half = (ask - bid) / 2, r = rng(12345), best = [], ends = [];
   let ev = 0;
@@ -91,16 +91,20 @@ export function odds({ S, K, days, iv, call, bid, ask, sessionLeft = 1, paths = 
 /** Trading days of option life from the open of `date` (expiry day itself counts). */
 export const life = (date, expiry) => tradingDaysBetween(date, expiry) + INTRADAY;
 
-/** Last trading day of the first week that leaves at least three trading days. */
+const friday = d => new Date(d + 'T12:00:00Z').getUTCDay() === 5;
+const tradable = d => { while (!isTradingDay(d)) d = addDay(d, -1); return d; };
+
+/** Last trading day of the first week that leaves at least two trading days: under a week, holidays aside. */
 export function weeklyExpiry(date) {
-  let d = date, n = 0;
-  for (;;) {
-    d = addDay(d);
-    if (isTradingDay(d)) n++;
-    if (new Date(d + 'T12:00:00Z').getUTCDay() !== 5) continue;
-    let e = d;
-    while (!isTradingDay(e)) e = addDay(e, -1);
-    if (n >= 3) return e;
+  for (let d = addDay(date); ; d = addDay(d)) {
+    if (friday(d) && tradingDaysBetween(date, d) >= 2) return tradable(d);
+  }
+}
+
+/** Monthly expiry (third Friday) at least four weeks out, for the bigger setups. */
+export function monthlyExpiry(date) {
+  for (let d = addDay(date, 28); ; d = addDay(d)) {
+    if (friday(d) && +d.slice(8) > 14 && +d.slice(8) < 22) return tradable(d);
   }
 }
 
@@ -113,68 +117,68 @@ export function modelQuote(S, K, days, iv, call) {
   return { bid: Math.max(0, Math.round(mid * 98) / 100), ask: Math.max(0.01, Math.round(mid * 102) / 100) };
 }
 
-/** The nearest round strike in a weekly expiry, priced by the model, with odds for one session. */
-export function modelContract(S, realised, call, date, sessionLeft = 1) {
-  const step = S >= 100 ? 5 : 1, strike = Math.round(S / step) * step;
-  const expiry = weeklyExpiry(date), iv = assumedVol(realised);
-  const days = life(date, expiry) - INTRADAY * (1 - sessionLeft);
-  const q = modelQuote(S, strike, days, iv, call);
-  return { strike, expiry, iv, days, ...q, odds: odds({ S, K: strike, days, iv, call, ...q, sessionLeft, paths: 4000 }) };
+export function solveIv(mid, S, K, days, call) {
+  let lo = 0.01, hi = 5;
+  if (mid <= price(S, K, days, lo, call) || mid >= price(S, K, days, hi, call)) return null;
+  for (let i = 0; i < 40; i++) { const m = (lo + hi) / 2; if (price(S, K, days, m, call) < mid) lo = m; else hi = m; }
+  return (lo + hi) / 2;
 }
 
-/** Modelled result of one past session; see `replay` for the assumptions. */
-function simulateDay({ open, high, low, close }, s, call) {
-  const iv = assumedVol(s.vol), ask = price(open, open, 5, iv, call) * 1.02;
-  const at = (x, d) => price(x, open, d, iv, call) * 0.98 / ask - 1;
-  const mid = 5 - INTRADAY / 2, best = at(call ? high : low, mid), worst = at(call ? low : high, mid);
-  const pnl = worst <= -STOP ? -STOP : best >= TARGET ? TARGET : at(close, 5 - INTRADAY);
-  return Math.round(pnl * 1000) / 1000;
+const strikeNear = S => { const step = S >= 100 ? 5 : 1; return Math.round(S / step) * step; };
+
+/** Exchange symbol for a contract, e.g. AMZN261231C00275000. */
+export const occ = (sym, expiry, call, strike) => sym + expiry.slice(2).replaceAll('-', '') + (call ? 'C' : 'P') + String(Math.round(strike * 1000)).padStart(8, '0');
+
+/** The nearest round strike in a weekly expiry, priced by the model, with odds for one session. */
+export function modelContract(S, realised, call, date, sessionLeft = 1) {
+  const strike = strikeNear(S), expiry = weeklyExpiry(date), iv = assumedVol(realised);
+  const days = life(date, expiry) - INTRADAY * (1 - sessionLeft), q = modelQuote(S, strike, days, iv, call);
+  return { strike, expiry, iv, days, ...q, odds: odds({ S, K: strike, days, iv, call, ...q, sessionLeft }) };
+}
+
+/** A month-plus call or put on a large pattern: what it pays if price reaches the pattern's target halfway to expiry. */
+export function bigSwing(S, realised, p, date) {
+  const call = p.side > 0, strike = strikeNear(S), expiry = monthlyExpiry(date), iv = assumedVol(realised), days = life(date, expiry);
+  const { ask } = modelQuote(S, strike, days, iv, call);
+  return {
+    call, strike, expiry, ask, move: p.target / S - 1,
+    pays: modelQuote(p.target, strike, days / 2, iv, call).bid / ask - 1,
+    // Chance a driftless price touches the target before expiry (reflection principle).
+    reach: Math.min(1, 2 * cdf(-Math.abs(Math.log(p.target / S)) / (iv * Math.sqrt(days / 252)))),
+  };
 }
 
 /**
- * How one ticker's trade did on every past day with a similar reading: same side,
- * at least 60% as strong. All matches count, winners and losers alike.
+ * Modelled result of buying at the first bar's open and holding through the last bar.
+ * Option prices are modelled: at the money, 5 trading days left at entry, 2% cost each
+ * way. Leaves at +30%, at -30% (or the open, if it gaps past the stop), or at the final
+ * close. If one day touches both exits it counts as a stop, or as a win when `kind` is set.
+ */
+export function simulate(bars, realised, call, kind = false) {
+  const K = bars[0].open, iv = assumedVol(realised), ask = price(K, K, 5, iv, call) * 1.02;
+  const at = (x, d) => price(x, K, d, iv, call) * 0.98 / ask - 1, done = x => Math.round(Math.max(x, -1) * 1000) / 1000;
+  let last = 0;
+  for (let i = 0; i < bars.length; i++) {
+    const { open, high, low, close } = bars[i], T = 5 - i;
+    if (i) { const gap = at(open, T); if (gap <= -STOP) return done(gap); if (gap >= TARGET) return done(gap); }
+    const hit = at(call ? high : low, T - INTRADAY / 2) >= TARGET;
+    if (at(call ? low : high, T - INTRADAY / 2) <= -STOP) return hit && kind ? TARGET : -STOP;
+    if (hit) return TARGET;
+    last = at(close, T - INTRADAY);
+  }
+  return done(last);
+}
+
+/**
+ * How one ticker's trade did on every day of the past year with a similar trend score:
+ * same side, at least 60% as strong. All matches count, winners and losers alike.
  */
 export function similarDays(bars, now, days = 250) {
   const rows = [];
-  for (let i = Math.max(60, bars.length - days); i < bars.length; i++) {
-    const s = score(bars.slice(Math.max(0, i - 90), i));
-    if (s.score * now <= 0 || Math.abs(s.score) < Math.abs(now) * 0.6) continue;
-    rows.push(simulateDay(bars[i], s, now > 0));
+  for (let i = Math.max(90, bars.length - days); i < bars.length; i++) {
+    const s = score(bars.slice(i - 90, i));
+    if (s.score * now > 0 && Math.abs(s.score) >= Math.abs(now) * 0.6) rows.push(simulate([bars[i]], s.vol, now > 0));
   }
-  const n = rows.length, share = f => (n ? rows.filter(f).length / n : 0);
-  return { n, hit: share(p => p >= TARGET), win: share(p => p > 0), avg: n ? rows.reduce((a, b) => a + b, 0) / n : 0 };
-}
-
-/**
- * Replays the ticker rule (highest |score|, known at the prior close) on past days.
- * Option prices are modelled: at the money, 5 days left, volatility 1.15x realised,
- * 2% cost each way. If a day touches both exits, it counts as a stop.
- */
-export function replay(history, days = 250) {
-  const maps = Object.entries(history).map(([sym, bars]) => ({ sym, bars, at: new Map(bars.map((b, i) => [b.date, i])) }));
-  const dates = [...new Set(maps.flatMap(m => m.bars.slice(-days).map(b => b.date)))].sort().slice(-days);
-  const rows = [];
-  for (const date of dates) {
-    let top = null;
-    for (const m of maps) {
-      const i = m.at.get(date);
-      if (i === undefined || i < 60) continue;
-      const s = score(m.bars.slice(Math.max(0, i - 90), i));
-      if (!top || Math.abs(s.score) > Math.abs(top.s.score)) top = { ...m, i, s };
-    }
-    if (!top) continue;
-    const call = top.s.score >= 0;
-    rows.push({ date, sym: top.sym, call, pnl: simulateDay(top.bars[top.i], top.s, call) });
-  }
-  const n = rows.length || 1;
-  let run = 0, streak = 0;
-  for (const r of rows) { run = r.pnl < 0 ? run + 1 : 0; streak = Math.max(streak, run); }
-  return {
-    rows, n: rows.length, streak,
-    hit: rows.filter(r => r.pnl >= TARGET).length / n,
-    win: rows.filter(r => r.pnl > 0).length / n,
-    stopped: rows.filter(r => r.pnl <= -STOP).length / n,
-    avg: rows.reduce((a, r) => a + r.pnl, 0) / n,
-  };
+  const n = rows.length;
+  return { n, win: n ? rows.filter(p => p > 0).length / n : 0, avg: n ? rows.reduce((a, b) => a + b, 0) / n : 0 };
 }

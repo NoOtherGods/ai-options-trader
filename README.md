@@ -1,14 +1,24 @@
 # First Bell
 
-One options trade per US market day, with its odds of gaining 30% and a public record of every result.
-Runs on Cloudflare Workers: a cron every 5 minutes drives one Durable Object that scans, enters, tracks and settles the trade.
+One call or put per US market day, justified by chart patterns, with its odds and a public record of every result.
+Live at https://first-bell.trt67pk4s4.workers.dev on Cloudflare Workers: a cron every 5 minutes drives one Durable Object.
 
-- `src/engine.js`: signal, pricing, odds, contract choice, historical replay (pure functions)
-- `src/calendar.js`: NYSE sessions. **Holiday lists run through 2027; extend them yearly.**
-- `src/worker.js`: share prices from Yahoo Finance, trade lifecycle, `/api/state`
-- `public/index.html`: the site
+- `src/patterns.js`: chart patterns (cup and handle, head and shoulders, double tops and bottoms, flags, triangles, breakouts, crosses, candles) and support/resistance
+- `src/lab.js`: compares five rules; picks the live one on older dates and grades it on newer ones
+- `src/engine.js`: trend score, option pricing, odds, contracts, trade simulation
+- `src/flow.js`: unusual options activity ("whale flags")
+- `src/worker.js`: data, daily pick, paper entry and exit, AI wording and chat, alerts, API
+- `src/calendar.js`: NYSE sessions. **Holiday lists run through 2027.**
+- `src/names.js`: tickers and expected earnings dates. **Refresh the dates every quarter.**
 
-`npm test` runs the engine tests; `npm run deploy` publishes.
+`npm test` runs the tests; `npm run deploy` publishes.
 
-30% is each trade's profit target, not an expected return. All option prices are modelled from real share prices; there is no option quote feed yet.
-Earnings and news are not checked. Education only, not financial advice.
+## Optional: real option quotes and whale flags
+
+Add two Worker secrets, `ALPACA_KEY` and `ALPACA_SECRET`, from a free Alpaca paper-trading account.
+Without them option prices are modelled from real share prices, and only share-volume surges are shown.
+
+## Limits
+
+30% is each trade's target, not an expected return: every rule in the lab lost money on average.
+Free-plan caps: 80 AI chats a day, 20 push alerts a morning. Education only, not financial advice.
