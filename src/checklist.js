@@ -8,7 +8,7 @@ export const CHECKS = [
   ['trend', 'Trend', 'Strong trend the same way'],
   ['clean', 'Clean', 'No pattern pointing the other way'],
   ['earnings', 'Report', 'No earnings before expiry'],
-  ['big', 'Bonus', 'Bonus: heavy trading in this direction, a sign of big money'],
+  ['big', 'Bonus', 'Heavy trading this way (bonus, not required)'],
 ];
 export const NEED = CHECKS.length - 1;
 
