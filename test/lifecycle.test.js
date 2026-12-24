@@ -13,7 +13,7 @@ registerHooks({
 const { Desk, exceptional } = await import('../src/worker.js');
 
 const DAY = 864e5, utc = s => Date.parse(s + 'Z');
-let now, move, tail, blank = false;
+let now, move, tail, blank = false, today = null;
 let quote = () => { const mid = 2 * Math.max(0.1, 1 + move * 20); return { bp: mid * 0.99, ap: mid * 1.01 }; };
 Date.now = () => now;
 console.error = () => {};
@@ -34,9 +34,9 @@ globalThis.fetch = async (u, o) => {
     if (u.includes('/contracts')) return Response.json({ option_contracts: ['X', 'OLD'].map(symbol => ({ symbol, type: 'call', strike_price: '110', expiration_date: near, open_interest: '300' })), next_page_token: null });
     return Response.json({ quotes: Object.fromEntries(new URL(u).searchParams.get('symbols').split(',').map(k => [k, quote()])) });
   }
-  const v = closes(), q = { open: v, close: v, high: v.map(c => c * 1.002), low: v.map(c => c * 0.998) };
+  const v = [...closes(), ...(today ? [today] : [])], q = { open: v, close: v, high: v.map(c => c * 1.002), low: v.map(c => c * 0.998) };
   if (blank) q.close = [...v.slice(0, -1), null];
-  const timestamp = v.map((_, i) => (utc('2026-12-22T14:30:00') - (v.length - 1 - i) * DAY) / 1000);
+  const timestamp = v.map((_, i) => (utc('2026-12-22T14:30:00') - (v.length - 1 - (today ? 1 : 0) - i) * DAY) / 1000);
   return Response.json({ chart: { result: [{ meta: { regularMarketPrice: v.at(-1) * (1 + move), regularMarketTime: now / 1000 }, timestamp, indicators: { quote: [q] } }] } });
 };
 
@@ -125,6 +125,19 @@ test('no buy signal while the pattern is still forming, and no log entry', async
   assert.equal((await at(d, '2026-12-23T15:00:00')).status, 'none');
   await at(d, '2026-12-23T21:15:00');
   assert.equal((await d.state()).log.length, 0);
+});
+
+test('a breakout today becomes a midday signal, but not before 10:30', async () => {
+  tail = [99];
+  const d = desk();
+  d.env = {};
+  assert.equal((await at(d, '2026-12-23T13:00:00')).status, 'none');
+  today = 101;
+  assert.equal((await at(d, '2026-12-23T14:45:00')).status, 'none');
+  const p = await at(d, '2026-12-23T15:30:00'), c = await d.chart(p.sym);
+  today = null;
+  assert.deepEqual([p.status, p.live, p.pattern], ['open', true, 'Cup and handle']);
+  assert.equal(c.bars.at(-1)[0], '2026-12-23');
 });
 
 test('a name that starts to qualify during the day becomes a trade', async () => {

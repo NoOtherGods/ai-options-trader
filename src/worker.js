@@ -18,7 +18,9 @@ import { NAMES, FUNDS, EARNINGS } from './names.js';
 const UNIVERSE = Object.keys(NAMES);
 const MIN_NAMES = 10;     // fewer than this means the price feed is failing
 const RESCAN = 30 * 6e4; // look again this often while no trade qualifies
-const VERSION = 14;       // bump to rebuild an early look after changing how picks are made
+const VERSION = 15;       // bump to rebuild an early look after changing how picks are made
+const LIVE = OPEN + 60;    // from 10:30 ET the checks include today's price so far
+const MIDDAY = { open: -0.066, live: -0.080, hitOpen: 0.19, hitLive: 0.09 }; // study/live.mjs, the 12 site names
 const LOCK = 8 * 60;     // 8:00 ET: the morning plan is fixed and alerts go out
 const ENTER = OPEN + 5;  // 9:35 ET: enter once the opening rush settles
 const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
@@ -118,7 +120,7 @@ export class Desk extends DurableObject {
       const { meta, timestamp = [], indicators } = (await yahoo(`/v8/finance/chart/${sym}?range=1d&interval=5m`)).chart.result[0], q = indicators.quote[0];
       const bars = timestamp.map((t, i) => ({ ...et(t * 1000), high: q.high?.[i], low: q.low?.[i], close: q.close?.[i], volume: q.volume?.[i] ?? 0 }))
         .filter(b => b.date === sess.date && b.min >= OPEN && b.min + 5 <= sess.min && b.min < sess.close && b.close > 0);
-      const S = meta.regularMarketPrice, [, , high, low] = c.bars.at(-1);
+      const S = meta.regularMarketPrice, [, , high, low] = c.bars.findLast(b => b[0] < sess.date);
       return { sym, S, at: meta.regularMarketTime * 1000, prev: { high, low }, setup: bars.length ? setup(bars) : null, contracts: contracts(S, c.sig.vol, sess) };
     }));
     return this.zeroed = { at: now, date: sess.date, phase: sess.phase, names, test: ZEROTEST };
@@ -168,15 +170,16 @@ export class Desk extends DurableObject {
   }
 
   async scan(sess, now) {
+    const live = sess.phase === 'open' && sess.min >= LIVE;
     const flows = new Map([...await this.db.list({ prefix: 'flow:' })].filter(([, f]) => now - f.at < 4 * 864e5).map(([k, f]) => [k.slice(5), f]));
     const history = {}, errors = [];
     const rows = (await Promise.all(UNIVERSE.map(async sym => {
       try {
         const [{ S, at, bars }, news] = await Promise.all([market(sym, '5y'), headlines(sym)]);
-        const done = history[sym] = bars.filter(b => b.date < sess.date), past = done.slice(-210);
+        const done = history[sym] = bars.filter(b => b.date < sess.date), today = live && bars.at(-1).date === sess.date ? [bars.at(-1)] : [], past = [...done, ...today].slice(-210);
         const earn = EARNINGS[sym] >= sess.date ? EARNINGS[sym] : null;
         return {
-          sym, S, at, news, earn, fund: FUNDS.has(sym), flow: flows.get(sym) ?? null, surge: surge(done), sig: { ...score(past), move1: done.at(-1).close / done.at(-2).close - 1 }, patterns: detect(past), levels: levels(past),
+          sym, S, at, today, news, earn, fund: FUNDS.has(sym), flow: flows.get(sym) ?? null, surge: surge(done), sig: { ...score(past), move1: done.at(-1).close / done.at(-2).close - 1 }, patterns: detect(past), levels: levels(past),
         };
       } catch (e) { errors.push(`${sym}: ${e.message}`); return null; }
     }))).filter(Boolean);
@@ -184,7 +187,7 @@ export class Desk extends DurableObject {
 
     // Only the chart half of the checklist can be backtested; whale history isn't free.
     const lab = runLab(history), rule = lab.rules.find(r => r.id === 'agree');
-    lab.study = STUDY; lab.hundred = HUNDRED; lab.live = rule.id; lab.rows = rule.rows;
+    lab.study = STUDY; lab.hundred = HUNDRED; lab.midday = MIDDAY; lab.live = rule.id; lab.rows = rule.rows;
     for (const r of lab.rules) delete r.rows;
 
     const left = sess.today && sess.min > OPEN ? Math.max(0.1, (sess.close - sess.min) / (sess.close - OPEN)) : 1;
@@ -206,7 +209,7 @@ export class Desk extends DurableObject {
     const top = rows[0], call = top.side > 0, go = top.check.all, lock = sess.today && sess.min >= LOCK;
     const lead = top.check.lead ?? top.patterns.find(p => p.side === top.side) ?? null;
     const pick = {
-      version: VERSION, date: sess.date, made: now, status: !lock ? 'preview' : go ? 'planned' : 'none', mode: go ? 'go' : 'none', marks: [],
+      version: VERSION, date: sess.date, made: now, live, status: !lock ? 'preview' : go ? 'planned' : 'none', mode: go ? 'go' : 'none', marks: [],
       sym: top.sym, call, spot: top.S, quoteAt: top.at, signal: top.sig, earn: top.earn, news: top.news, evidence: evidence(top, call),
       pattern: lead?.name ?? null, patternId: lead ? lead.id + lead.side : null, check: { ok: top.check.ok, passed: top.check.passed },
     };
@@ -236,7 +239,7 @@ export class Desk extends DurableObject {
     const round = x => Math.round(x * 100) / 100;
     for (const r of rows) await this.db.put('chart:' + r.sym, {
       ...r, flow: null, name: NAMES[r.sym],
-      bars: history[r.sym].slice(-310).map(b => [b.date, round(b.open), round(b.high), round(b.low), round(b.close)]),
+      today: null, bars: [...history[r.sym], ...r.today].slice(-310).map(b => [b.date, round(b.open), round(b.high), round(b.low), round(b.close)]),
     });
     await this.db.put('lab', lab);
     await this.db.put('pick', pick);
@@ -330,6 +333,7 @@ export class Desk extends DurableObject {
       hundred: `The latest ${HUNDRED.last.n} past trades that passed the chart checks and had the volume bonus averaged ${pct(HUNDRED.last.avg)}; ${pct(HUNDRED.last.win, 0)} gained.`,
       backtest: `The chart half of the checklist averaged ${pct(rule.fresh.avg)} per trade over ${rule.fresh.n} recent trades. It lost money. The whale half cannot be backtested.`,
       big_study: `${STUDY.tested} pattern and contract setups were tested on ${STUDY.stocks} stocks. The one chosen for the final exam lost ${pct(-STUDY.exam.avg, 0)} per trade. No setup earned a place on the site.`,
+      midday: `From 10:30 AM ET the checks use live prices. In a two-year test midday signals averaged ${pct(MIDDAY.live)} per trade, against ${pct(MIDDAY.open)} for morning ones.`,
       zero_dte: `The 0DTE tab shows SPY and QQQ ideas that expire today or next session. Never buy signals. Tested over 60 days, the rule averaged ${pct(ZEROTEST.dte0.avg, 0)} per 0DTE trade and ${pct(ZEROTEST.dte1.avg, 0)} per 1DTE trade.`,
       other_charts: p.board.map(b => `${b.sym} ${usd(b.S)} score ${b.score}${b.pattern ? ` ${b.pattern.name} (${b.pattern.state})` : ''}`),
     };
