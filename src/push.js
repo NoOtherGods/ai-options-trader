@@ -28,6 +28,11 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
 self.addEventListener('push', e => e.waitUntil((async () => {
   let title = 'First Bell', body = 'Today\\'s trade is ready.';
   try {
+    const s = await self.registration.pushManager.getSubscription(), h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s.endpoint));
+    const m = await (await fetch('/api/inbox?id=' + [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join(''))).json();
+    if (m.title) return self.registration.showNotification(m.title, { body: m.body, icon: '/icon.png', tag: m.title });
+  } catch {}
+  try {
     const p = (await (await fetch('/api/state')).json()).pick, side = p.call ? 'call' : 'put';
     if (p.mode === 'go') { title = p.sym + ' $' + p.strike + ' ' + side; title = 'Buy signal: ' + title; body = 'Passed all 4 chart checks. Near $' + p.ask.toFixed(2) + '. Unproven, so paper trade it. Tap for the plan.'; }
     if (p.swings.some(s => s.long)) body += ' Plus a rare long-term setup.';

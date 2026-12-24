@@ -176,3 +176,43 @@ test('long-term trades need every item on the checklist', () => {
   for (const bad of [{ sig: { score: 40 } }, { earn: '2027-02-04' }, { S: 118 }]) assert.ok(!exceptional({ ...r, ...bad }, p, far));
   assert.ok(!exceptional(r, { ...p, state: 'forming' }, far));
 });
+
+test('own trades: log, estimate, alert once, sell, and settle at expiry', async () => {
+  tail = [99];
+  const d = desk(), id = 'a', b = { op: 'add', sym: 'AMZN', call: true, strike: 100, expiry: '2026-12-31', n: 8, entry: 1.5, date: '2026-12-23' };
+  d.env = {};
+  await at(d, '2026-12-23T15:00:00');
+  await d.change(id, { op: 'plan', target: 1, hold: 1, budget: 4000 });
+  let me = await d.change(id, b);
+  assert.ok(Math.abs(me.trades[0].est - 1.5) < 0.02, `est ${me.trades[0].est}`);
+  assert.deepEqual([me.stats.open, me.stats.left, me.stats.shot], [1200, 2800, 500]);
+  await at(d, '2026-12-23T15:05:00', 0.05);
+  const first = (await d.db.get('me:a')).trades[0].alerted;
+  assert.ok(first);
+  await at(d, '2026-12-23T15:10:00', 0.05);
+  assert.equal((await d.db.get('me:a')).trades[0].alerted, first);
+  me = await d.change(id, { op: 'close', trade: me.trades[0].id, price: 3 });
+  assert.deepEqual([me.stats.total, me.stats.best, me.stats.doubles, me.stats.left], [1200, 1, 1, 4000]);
+  me = await d.change(id, { ...b, strike: 90, expiry: '2026-12-22', date: '2026-12-21' });
+  assert.deepEqual([me.trades[0].closed.how, me.trades[0].closed.price], ['expired', 9]);
+  for (const bad of [{ sym: 'NOPE' }, { n: 1.5 }, { expiry: '2026-12-25' }, { date: '2026-12-24' }, { entry: 0 }]) assert.ok((await d.personal({ id, ...b, ...bad })).error);
+  assert.ok((await d.personal({ id, op: 'close', trade: me.trades[0].id, price: 5 })).error);
+});
+
+test('game: the AI call is hidden until you call, locks at the open, and is scored after the close', async () => {
+  tail = [99];
+  const d = desk();
+  d.env = {};
+  await at(d, '2026-12-23T13:00:00');
+  assert.equal((await d.mine('a')).game.ai, null);
+  const g = (await d.change('a', { op: 'call', side: -1 })).game;
+  assert.equal(g.mine, -1);
+  assert.ok(g.ai);
+  assert.ok((await d.personal({ id: 'a', op: 'call', side: 1 })).error);
+  now = utc('2026-12-23T15:00:00');
+  assert.ok((await d.personal({ id: 'b', op: 'call', side: 1 })).error);
+  today = 101;
+  await at(d, '2026-12-23T21:15:00');
+  today = null;
+  assert.deepEqual((await d.mine('a')).score, { n: 1, you: 0, ai: g.ai === 1 ? 1 : 0 });
+});

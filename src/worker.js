@@ -10,6 +10,7 @@ import { flagStats, HORIZONS } from './flaglog.js';
 import { push, newKeys, validEndpoint, SERVICE_WORKER, MANIFEST } from './push.js';
 import { ZERO, setup, contracts } from './zero.js';
 import { ZEROTEST } from './zerotest.js';
+import { blank, cleanPlan, cleanTrade, fitIv, estimate, atExpiry, stats, gameScore, PLANS, MAX_TRADES } from './me.js';
 import { HUNDRED } from './hundred.js';
 import { STUDY } from './study.js';
 import { readFlow } from './flow.js';
@@ -18,7 +19,8 @@ import { NAMES, FUNDS, EARNINGS } from './names.js';
 const UNIVERSE = Object.keys(NAMES);
 const MIN_NAMES = 10;     // fewer than this means the price feed is failing
 const RESCAN = 30 * 6e4; // look again this often while no trade qualifies
-const VERSION = 15;       // bump to rebuild an early look after changing how picks are made
+const VERSION = 16;
+const MAX_PEOPLE = 300;       // bump to rebuild an early look after changing how picks are made
 const LIVE = OPEN + 60;    // from 10:30 ET the checks include today's price so far
 const MIDDAY = { open: -0.066, live: -0.080, hitOpen: 0.19, hitLive: 0.09 }; // study/live.mjs, the 12 site names
 const LOCK = 8 * 60;     // 8:00 ET: the morning plan is fixed and alerts go out
@@ -88,7 +90,7 @@ export function exceptional(r, p, expiry) {
 }
 
 export class Desk extends DurableObject {
-  constructor(ctx, env) { super(ctx, env); this.env = env; this.db = ctx.storage; this.busy = null; this.visitors = new Map(); }
+  constructor(ctx, env) { super(ctx, env); this.env = env; this.db = ctx.storage; this.busy = null; this.visitors = new Map(); this.spots = new Map(); }
 
   /** Runs at most one update at a time; concurrent callers share it. */
   tick() { return this.busy ??= this.update().finally(() => { this.busy = null; }); }
@@ -108,6 +110,110 @@ export class Desk extends DurableObject {
   async chart(sym) {
     const c = await this.db.get('chart:' + sym);
     return c && { ...c, flow: await this.db.get('flow:' + sym) ?? null, connected: this.connected() };
+  }
+
+  /** Sets the next up-or-down question, a different name each day, and settles finished ones. */
+  async game(sess, live, rows, history) {
+    const key = 'game:' + sess.date, sym = UNIVERSE[Math.floor(Date.parse(sess.date) / 864e5) % UNIVERSE.length], r = rows.find(x => x.sym === sym);
+    if (!live && r && !await this.db.get(key)) await this.db.put(key, { date: sess.date, sym, side: r.side });
+    for (const [k, g] of await this.db.list({ prefix: 'game:', reverse: true, limit: 10 })) {
+      const b = !g.result && g.date < sess.date && history[g.sym]?.find(x => x.date === g.date);
+      if (b) await this.db.put(k, { ...g, result: b.close >= b.open ? 1 : -1 });
+    }
+  }
+
+  /** Share price, shared between visitors for a minute. */
+  async spot(sym) {
+    const hit = this.spots.get(sym), now = Date.now();
+    if (hit && now - hit.t < 6e4) return hit.S;
+    const { S } = await market(sym);
+    this.spots.set(sym, { S, t: now });
+    return S;
+  }
+
+  /** Settles a visitor's expired trades from the closing price on expiry day. Returns true if anything changed. */
+  async settle(me, sess) {
+    let changed = false;
+    if ((await this.db.get('pick'))?.date !== sess.date) return false; // charts may still hold a midday price for expiry day
+    for (const t of me.trades) if (!t.closed && t.expiry < sess.date) {
+      const b = (await this.db.get('chart:' + t.sym))?.bars.find(x => x[0] === t.expiry);
+      if (b) { t.closed = { price: atExpiry(t, b[4]), date: t.expiry, how: 'expired' }; changed = true; }
+    }
+    return changed;
+  }
+
+  /** During market hours, tells visitors once when one of their trades is estimated to be at its target. */
+  async checkMine(sess, now) {
+    let sent = 0;
+    for (const [key, me] of await this.db.list({ prefix: 'me:', limit: MAX_PEOPLE })) {
+      let changed = await this.settle(me, sess);
+      if (sess.phase === 'open') for (const t of me.trades) if (!t.closed && !t.alerted && t.expiry >= sess.date) {
+        let est;
+        try { est = estimate(t, await this.spot(t.sym), sess); } catch { continue; }
+        if (est < t.entry * (1 + t.target)) continue;
+        t.alerted = now; changed = true;
+        const endpoint = me.sub && sent < 10 && await this.db.get(me.sub);
+        if (endpoint) { sent++; await this.notify(me.sub, endpoint, `Your ${t.sym} $${t.strike} ${t.call ? 'call' : 'put'} may be up ${pct(t.target, 0)}`, `Estimated near ${usd(est)}. You paid ${usd(t.entry)}. Check the real price in your broker app.`); }
+      }
+      if (changed) await this.db.put(key, me);
+    }
+  }
+
+  /** Entry point for one visitor's own data. The id is a random secret kept in their browser. */
+  async personal(b) {
+    try { return b.op ? await this.change(b.id, b) : await this.mine(b.id); } catch (e) { return { error: e.message }; }
+  }
+
+  async mine(id) {
+    const sess = session(Date.now()), today = et(Date.now()).date, key = 'me:' + id, me = await this.db.get(key) ?? blank();
+    if (await this.settle(me, sess)) await this.db.put(key, me);
+    const trades = await Promise.all(me.trades.map(async t => {
+      if (t.closed || t.expiry < sess.date) return t;
+      try { return { ...t, est: estimate(t, await this.spot(t.sym), sess) }; } catch { return t; }
+    }));
+    const games = [...(await this.db.list({ prefix: 'game:', reverse: true, limit: 250 })).values()], g = games.find(x => x.date === sess.date), open = Date.now() < sess.openAt, call = g && me.calls[g.date];
+    return {
+      plan: me.plan, plans: PLANS, trades: trades.reverse(), stats: stats(me, today), alerts: !!me.sub, today, score: gameScore(me.calls, games),
+      game: g ? { date: g.date, sym: g.sym, open, mine: call ?? null, ai: call || !open ? g.side : null } : null, // the AI's call stays hidden until you make yours
+    };
+  }
+
+  async change(id, b) {
+    const key = 'me:' + id, now = Date.now(), sess = session(now), today = et(now).date, old = await this.db.get(key), me = old ?? blank();
+    if (!old && (await this.db.list({ prefix: 'me:', limit: MAX_PEOPLE })).size >= MAX_PEOPLE) throw new Error('The site is full right now');
+    const t = me.trades.find(x => x.id === b.trade);
+    if (b.op === 'plan') me.plan = cleanPlan(b);
+    else if (b.op === 'add') {
+      if (me.trades.length >= MAX_TRADES) throw new Error(`The limit is ${MAX_TRADES} trades. Remove an old one first`);
+      const x = cleanTrade(b, me.plan, today), c = await this.db.get('chart:' + x.sym);
+      if (!c) throw new Error('Prices are still loading. Try again in a minute');
+      const { now: _, ...rest } = x;
+      me.trades.push({ ...rest, iv: x.expiry >= sess.date ? fitIv(x, await this.spot(x.sym), c.sig.vol, sess, today) : null, id: crypto.randomUUID() });
+    } else if (b.op === 'close' && t && !t.closed) {
+      if (!(typeof b.price === 'number' && b.price >= 0 && b.price <= 1e4)) throw new Error('Check the price you sold at');
+      t.closed = { price: b.price, date: today, how: 'sold' };
+    } else if (b.op === 'remove' && t) me.trades = me.trades.filter(x => x !== t);
+    else if (b.op === 'call' && [1, -1].includes(b.side)) {
+      const g = await this.db.get('game:' + sess.date);
+      if (!g || now >= sess.openAt) throw new Error('Calls lock when the market opens');
+      if (me.calls[g.date]) throw new Error('You already made this call');
+      me.calls[g.date] = b.side;
+    } else if (b.op === 'alerts') me.sub = b.endpoint && await this.db.get(await subId(b.endpoint)) ? await subId(b.endpoint) : null;
+    else throw new Error('That did not work. Refresh and try again');
+    await this.db.put(key, me);
+    return this.mine(id);
+  }
+
+  /** Leaves a message for one device, then wakes it. Pushes carry no text of their own. */
+  async notify(sub, endpoint, title, body) {
+    await this.db.put('inbox' + sub, { title, body, at: Date.now() });
+    try { if ([404, 410].includes(await push(endpoint, await this.pushKey(), this.env.SITE))) await this.db.delete(sub); } catch (e) { console.warn('push', e.message); }
+  }
+
+  async inbox(hash) {
+    const key = 'inboxsub:' + hash, m = await this.db.get(key);
+    if (m) await this.db.delete(key);
+    return m && Date.now() - m.at < 2 * 36e5 ? m : {};
   }
 
   /** The SPY and QQQ 0 to 1 day channel. Read on demand and shared for a minute. */
@@ -146,6 +252,7 @@ export class Desk extends DurableObject {
       if (!scanned) { // separate run, to stay under the request limit
         await this.watchWhales(now);
         await this.recordFlags(sess, now);
+        await this.checkMine(sess, now);
       }
     } catch (e) {
       console.error(e.stack);
@@ -236,6 +343,7 @@ export class Desk extends DurableObject {
       return { buy, long, passed: r.check.passed, state: p.state, sym: r.sym, name: p.name, target: p.target, ...bigSwing(r.S, r.sig.vol, p, sess.date, long ? far : near) };
     });
 
+    await this.game(sess, live, rows, history);
     const round = x => Math.round(x * 100) / 100;
     for (const r of rows) await this.db.put('chart:' + r.sym, {
       ...r, flow: null, name: NAMES[r.sym],
@@ -353,19 +461,20 @@ export class Desk extends DurableObject {
   }
 
   async subscribe(endpoint, on) {
-    const id = 'sub:' + [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint)))].map(b => b.toString(16).padStart(2, '0')).join('');
+    const id = await subId(endpoint);
     if (!on) { await this.db.delete(id); return true; }
     if ((await this.db.list({ prefix: 'sub:', limit: MAX_SUBS })).size >= MAX_SUBS) return false;
     await this.db.put(id, endpoint);
     return true;
   }
 
-  async alert() {
+  async alert(title, body) {
     const subs = await this.db.list({ prefix: 'sub:' });
     if (!subs.size) return;
     const keys = await this.pushKey(), all = [...subs];
     // Workers on the free plan allow 50 outside requests per run; the scan has used 24.
     for (const [id, endpoint] of all.slice(0, 20)) {
+      if (title) { await this.notify(id, endpoint, title, body); continue; }
       try { if ([404, 410].includes(await push(endpoint, keys, this.env.SITE))) await this.db.delete(id); } catch (e) { console.warn('push', e.message); }
     }
     if (all.length > 20) console.warn(`${all.length - 20} alerts not sent: over the per-run limit`);
@@ -405,9 +514,11 @@ export class Desk extends DurableObject {
     Object.assign(p, { status: 'closed', pnl, reason, closed: now });
     await this.db.put('pick', p);
     await this.db.put(`log:${p.date}`, { date: p.date, sym: p.sym, call: p.call, strike: p.strike, expiry: p.expiry, entry: p.entry, pnl, reason, pattern: p.pattern, real: p.real });
+    if (reason === 'target') await this.alert(`${p.sym} hit +50%`, `Today's ${p.sym} $${p.strike} ${p.call ? 'call' : 'put'} reached the target${p.real ? '' : ', by estimate. Check the real price in your broker app'}.`);
   }
 }
 
+const subId = async endpoint => 'sub:' + [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint)))].map(b => b.toString(16).padStart(2, '0')).join('');
 const desk = env => env.DESK.get(env.DESK.idFromName('main'));
 const SAFE = { 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'strict-origin-when-cross-origin' };
 const reply = (body, type, cache = 'no-cache') => new Response(body, { headers: { 'content-type': type, 'cache-control': cache, ...SAFE } });
@@ -422,6 +533,10 @@ export default {
       case 'GET /manifest.json': return reply(JSON.stringify(MANIFEST), 'application/manifest+json');
       case 'GET /icon.png': return reply(icon, 'image/png', 'public, max-age=86400');
       case 'GET /api/state': return json(await desk(env).state());
+      case 'GET /api/inbox': {
+        const h = url.searchParams.get('id') ?? '';
+        return /^[0-9a-f]{64}$/.test(h) ? json(await desk(env).inbox(h)) : json({ error: 'Bad id' }, 400);
+      }
       case 'GET /api/zero': {
         try { return json(await desk(env).zero()); } catch (e) { console.warn('zero', e.message); return json({ error: 'Prices are unavailable' }, 503); }
       }
@@ -431,11 +546,17 @@ export default {
       }
       case 'GET /api/push-key': return json({ key: (await desk(env).pushKey()).pub });
     }
-    if (req.method === 'POST' && ['/api/chat', '/api/subscribe'].includes(url.pathname)) {
+    if (req.method === 'POST' && ['/api/chat', '/api/subscribe', '/api/me'].includes(url.pathname)) {
       if (req.headers.get('origin') !== url.origin) return json({ error: 'Wrong origin' }, 403);
       const raw = await req.text();
       let b;
       try { b = raw.length < 8000 && JSON.parse(raw); } catch { /* handled below */ }
+      if (url.pathname === '/api/me') {
+        if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(b?.id)) return json({ error: 'Bad id' }, 400);
+        if (b.op === 'alerts' && b.endpoint && !validEndpoint(b.endpoint)) return json({ error: 'Unsupported push service' }, 400);
+        const r = await desk(env).personal(b);
+        return json(r, r.error ? 400 : 200);
+      }
       if (url.pathname === '/api/subscribe') {
         if (!validEndpoint(b?.endpoint)) return json({ error: 'Unsupported push service' }, 400);
         return await desk(env).subscribe(b.endpoint, b.on !== false) ? json({ ok: true }) : json({ error: 'Alerts are full' }, 503);
