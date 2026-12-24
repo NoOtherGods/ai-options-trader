@@ -62,6 +62,7 @@ async function opened() {
   await flows(d);
   assert.equal((await d.db.get('pick')).mode, 'go');
   assert.equal((await at(d, '2026-12-23T13:00:00')).status, 'planned');
+  assert.ok((await d.db.get('pick')).board.every(b => b.other.side === -b.side && b.other.passed < 4 && b.other.ask > 0));
   assert.equal((await at(d, '2026-12-23T14:32:00')).status, 'planned');
   const p = await at(d, '2026-12-23T14:35:00');
   assert.equal(p.status, 'open');

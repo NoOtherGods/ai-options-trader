@@ -6,6 +6,7 @@ Live at https://firstbelltrades.pages.dev, a Cloudflare Pages address that forwa
 - `src/patterns.js`: chart patterns (cup and handle, head and shoulders, double tops and bottoms, flags, triangles, breakouts, crosses, candles) and support/resistance
 - `src/checklist.js`: the four required chart checks, plus a bonus for heavy volume or a whale flag
 - `src/flaglog.js`: compares flagged names with unflagged ones after 1, 5 and 10 closes
+- `src/zero.js`: SPY and QQQ 0 to 1 day ideas; `study/zero.mjs` replays the rule and writes `src/zerotest.js`
 - `src/lab.js`: backtests five chart rules; "agree" is the chart half of the checklist
 - `src/engine.js`: trend score, option pricing, odds, contracts, trade simulation
 - `src/flow.js`: unusual options activity ("whale flags")

@@ -8,6 +8,8 @@ import { runLab, RULES } from './lab.js';
 import { checklist, CHECKS, NEED } from './checklist.js';
 import { flagStats, HORIZONS } from './flaglog.js';
 import { push, newKeys, validEndpoint, SERVICE_WORKER, MANIFEST } from './push.js';
+import { ZERO, setup, contracts } from './zero.js';
+import { ZEROTEST } from './zerotest.js';
 import { HUNDRED } from './hundred.js';
 import { STUDY } from './study.js';
 import { readFlow } from './flow.js';
@@ -16,7 +18,7 @@ import { NAMES, FUNDS, EARNINGS } from './names.js';
 const UNIVERSE = Object.keys(NAMES);
 const MIN_NAMES = 10;     // fewer than this means the price feed is failing
 const RESCAN = 30 * 6e4; // look again this often while no trade qualifies
-const VERSION = 13;       // bump to rebuild an early look after changing how picks are made
+const VERSION = 14;       // bump to rebuild an early look after changing how picks are made
 const LOCK = 8 * 60;     // 8:00 ET: the morning plan is fixed and alerts go out
 const ENTER = OPEN + 5;  // 9:35 ET: enter once the opening rush settles
 const MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
@@ -106,6 +108,22 @@ export class Desk extends DurableObject {
     return c && { ...c, flow: await this.db.get('flow:' + sym) ?? null, connected: this.connected() };
   }
 
+  /** The SPY and QQQ 0 to 1 day channel. Read on demand and shared for a minute. */
+  async zero() {
+    const now = Date.now(), sess = session(now);
+    if (this.zeroed && now - this.zeroed.at < 6e4 && this.zeroed.date === sess.date) return this.zeroed;
+    const names = await Promise.all(ZERO.map(async sym => {
+      const c = await this.db.get('chart:' + sym);
+      if (!c) throw new Error('Charts are not loaded yet');
+      const { meta, timestamp = [], indicators } = (await yahoo(`/v8/finance/chart/${sym}?range=1d&interval=5m`)).chart.result[0], q = indicators.quote[0];
+      const bars = timestamp.map((t, i) => ({ ...et(t * 1000), high: q.high?.[i], low: q.low?.[i], close: q.close?.[i], volume: q.volume?.[i] ?? 0 }))
+        .filter(b => b.date === sess.date && b.min >= OPEN && b.min + 5 <= sess.min && b.min < sess.close && b.close > 0);
+      const S = meta.regularMarketPrice, [, , high, low] = c.bars.at(-1);
+      return { sym, S, at: meta.regularMarketTime * 1000, prev: { high, low }, setup: bars.length ? setup(bars) : null, contracts: contracts(S, c.sig.vol, sess) };
+    }));
+    return this.zeroed = { at: now, date: sess.date, phase: sess.phase, names, test: ZEROTEST };
+  }
+
   connected() { return !!(this.env.ALPACA_KEY && this.env.ALPACA_SECRET); }
 
   async update() {
@@ -176,6 +194,11 @@ export class Desk extends DurableObject {
       r.occ = occ(r.sym, r.c.expiry, r.side > 0, r.c.strike);
     }
     const quotes = await this.quotes(rows.map(r => r.occ));
+    // The side the trend argues against, so the board can show calls and puts for every name.
+    const other = r => {
+      const { ok, passed } = checklist(r, -r.side, { ...r.c, quote: null });
+      return { side: -r.side, ok, passed, strike: r.c.strike, expiry: r.c.expiry, ask: modelQuote(r.S, r.c.strike, r.c.days, r.c.iv, r.side < 0).ask };
+    };
     for (const r of rows) r.check = checklist(r, r.side, { ...r.c, quote: quotes[r.occ] ?? null });
     const strength = r => Math.abs(RULES.agree.f(r.sig, r.patterns)) + Math.abs(r.sig.score) / 100;
     rows.sort((a, b) => b.check.all - a.check.all || b.check.passed - a.check.passed || b.check.ok.big - a.check.ok.big || strength(b) - strength(a));
@@ -200,7 +223,7 @@ export class Desk extends DurableObject {
       if (top.check.wide) missing.push('a smaller gap between the bid and the ask');
       Object.assign(pick, { author: 'rules', thesis: `Nothing passes all ${NEED} chart checks, so there is no buy signal. ${top.sym} comes closest with ${top.check.passed}. It still needs: ${missing.join('; ')}.` });
     }
-    pick.board = rows.map(r => ({ sym: r.sym, side: r.side, score: r.sig.score, ok: r.check.ok, passed: r.check.passed, strike: r.c.strike, expiry: r.c.expiry, ask: quotes[r.occ]?.ask ?? r.c.ask, whale: r.flow?.strong ? r.flow.side : 0, S: r.S, pattern: r.patterns[0] ? { name: r.patterns[0].name, state: r.patterns[0].state } : null }));
+    pick.board = rows.map(r => ({ other: other(r), sym: r.sym, side: r.side, score: r.sig.score, ok: r.check.ok, passed: r.check.passed, strike: r.c.strike, expiry: r.c.expiry, ask: quotes[r.occ]?.ask ?? r.c.ask, whale: r.flow?.strong ? r.flow.side : 0, S: r.S, pattern: r.patterns[0] ? { name: r.patterns[0].name, state: r.patterns[0].state } : null }));
     const near = swingExpiry(sess.date), far = monthlyExpiry(sess.date);
     pick.swings = rows.flatMap(r => {
       const p = r.check.lead ?? r.patterns.find(x => x.side === r.side && WEIGHT[x.id] >= 3);
@@ -307,6 +330,7 @@ export class Desk extends DurableObject {
       hundred: `The latest ${HUNDRED.last.n} past trades that passed the chart checks and had the volume bonus averaged ${pct(HUNDRED.last.avg)}; ${pct(HUNDRED.last.win, 0)} gained.`,
       backtest: `The chart half of the checklist averaged ${pct(rule.fresh.avg)} per trade over ${rule.fresh.n} recent trades. It lost money. The whale half cannot be backtested.`,
       big_study: `${STUDY.tested} pattern and contract setups were tested on ${STUDY.stocks} stocks. The one chosen for the final exam lost ${pct(-STUDY.exam.avg, 0)} per trade. No setup earned a place on the site.`,
+      zero_dte: `The 0DTE tab shows SPY and QQQ ideas that expire today or next session. Never buy signals. Tested over 60 days, the rule averaged ${pct(ZEROTEST.dte0.avg, 0)} per 0DTE trade and ${pct(ZEROTEST.dte1.avg, 0)} per 1DTE trade.`,
       other_charts: p.board.map(b => `${b.sym} ${usd(b.S)} score ${b.score}${b.pattern ? ` ${b.pattern.name} (${b.pattern.state})` : ''}`),
     };
     try {
@@ -394,6 +418,9 @@ export default {
       case 'GET /manifest.json': return reply(JSON.stringify(MANIFEST), 'application/manifest+json');
       case 'GET /icon.png': return reply(icon, 'image/png', 'public, max-age=86400');
       case 'GET /api/state': return json(await desk(env).state());
+      case 'GET /api/zero': {
+        try { return json(await desk(env).zero()); } catch (e) { console.warn('zero', e.message); return json({ error: 'Prices are unavailable' }, 503); }
+      }
       case 'GET /api/chart': {
         const s = url.searchParams.get('s'), c = Object.hasOwn(NAMES, s) && await desk(env).chart(s);
         return c ? json(c) : json({ error: 'Unknown ticker' }, 404);

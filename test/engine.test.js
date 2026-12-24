@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { price, solveIv, occ, odds, score, simulate, modelContract, weeklyExpiry, swingExpiry, monthlyExpiry } from '../src/engine.js';
 import { detect } from '../src/patterns.js';
 import { runLab } from '../src/lab.js';
+import { setup, contracts, replay } from '../src/zero.js';
 import { findWhales } from '../src/flow.js';
 import { checklist } from '../src/checklist.js';
 import { flagStats } from '../src/flaglog.js';
@@ -123,4 +124,16 @@ test('flag log: compares flagged names with unflagged ones from the same day', (
 test('push: only real push services are accepted', () => {
   assert.ok(validEndpoint('https://web.push.apple.com/abc'));
   for (const u of ['http://fcm.googleapis.com/x', 'https://evil.com/fcm.googleapis.com', 'https://fcm.googleapis.com.evil.com/', 'nope', null]) assert.ok(!validEndpoint(u));
+});
+
+test('0DTE: both sides fire only after the first half hour, and the last hour is skipped', () => {
+  const bars = (...v) => v.map((c, i) => ({ min: 570 + i * 5, high: c + 0.1, low: c - 0.1, close: c, volume: 100 })), base = [100, 100.2, 99.9, 100.1, 100, 100];
+  assert.equal(setup(bars(...base)), null);
+  assert.deepEqual([101, 99, 100].map(x => setup(bars(...base, x)).side), [1, -1, 0]);
+  const s = { date: '2026-12-24', today: true, min: 600, close: 780 }, c = contracts(100, 0.2, s);
+  assert.deepEqual(c.map(o => [o.dte, o.expiry, o.call]), [[0, '2026-12-24', true], [0, '2026-12-24', false], [1, '2026-12-28', true], [1, '2026-12-28', false]]);
+  assert.ok(c[0].ask < c[2].ask);
+  assert.equal(contracts(100, 0.2, { ...s, min: 730 }).length, 0);
+  assert.deepEqual(replay(bars(...base, 99, 95), 0.2, 960, 0), { call: false, pnl: 0.5 });
+  assert.equal(replay(bars(...base, 100), 0.2, 960, 0), null);
 });
